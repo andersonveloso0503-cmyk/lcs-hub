@@ -18,8 +18,24 @@ import { useLeadsProspeccao } from "../prospeccao/useLeadsProspeccao";
 // ============================================================================
 
 const SEGMENTOS = [
-  { valor: "condominios", label: "Condomínios", query: "condomínios em Porto Alegre" },
-  { valor: "empresas", label: "Empresas / escritórios", query: "empresas em Porto Alegre" },
+  { valor: "condominios", label: "Condomínios", termo: "condomínios" },
+  { valor: "administradoras", label: "Administradoras de condomínio", termo: "administradora de condomínios" },
+  { valor: "empresas", label: "Empresas / escritórios", termo: "empresas" },
+];
+
+const CIDADES = [
+  "Porto Alegre",
+  "Canoas",
+  "Gravataí",
+  "Cachoeirinha",
+  "Viamão",
+  "Alvorada",
+  "Esteio",
+  "Sapucaia do Sul",
+  "São Leopoldo",
+  "Novo Hamburgo",
+  "Guaíba",
+  "Eldorado do Sul",
 ];
 
 async function chamarProspeccao(action, extra = {}) {
@@ -175,6 +191,7 @@ function TabelaLeads() {
 
 export default function ProspeccaoModule() {
   const [segmento, setSegmento] = useState(SEGMENTOS[0].valor);
+  const [cidade, setCidade] = useState(CIDADES[0]);
   const [statusBusca, setStatusBusca] = useState("idle"); // idle | loading | done | error
   const [statusEmail, setStatusEmail] = useState("idle");
   const [statusWhats, setStatusWhats] = useState("idle");
@@ -190,7 +207,7 @@ export default function ProspeccaoModule() {
     setErro("");
     try {
       const data = await chamarProspeccao("prospeccao_buscar", {
-        query: segmentoAtual.query,
+        query: `${segmentoAtual.termo} em ${cidade} RS`,
         segmento: segmentoAtual.valor,
         maxResults: 20,
         origem: "manual",
@@ -259,6 +276,16 @@ export default function ProspeccaoModule() {
             </button>
           ))}
         </div>
+        <label style={styles.cidadeLabel}>
+          Cidade:{" "}
+          <select value={cidade} onChange={(e) => setCidade(e.target.value)} style={styles.cidadeSelect}>
+            {CIDADES.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </label>
         <button
           onClick={rodarBusca}
           disabled={statusBusca === "loading"}
@@ -348,6 +375,8 @@ const styles = {
   },
   h2: { fontSize: 16, fontWeight: 700, margin: "0 0 12px", color: "#13202E" },
   helperText: { fontSize: 13, color: "#5A6B7A", margin: "0 0 14px", lineHeight: 1.5 },
+  cidadeLabel: { display: "block", fontSize: 14, marginBottom: 16 },
+  cidadeSelect: { padding: "8px 10px", borderRadius: 8, fontSize: 14, marginLeft: 4 },
   segmentoGrid: { display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" },
   segmentoBtn: {
     padding: "10px 14px",

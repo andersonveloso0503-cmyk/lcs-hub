@@ -110,6 +110,10 @@ const PROSPECCAO_SECRET = process.env.PROSPECCAO_SECRET || "";
 // vezes no mesmo dia — o contador fica salvo no Firestore.
 const PROSPECCAO_LIMITE_DIARIO = parseInt(process.env.PROSPECCAO_LIMITE_DIARIO || "5", 10);
 
+// Endereço público do LCS Hub, usado pra montar o link "sair da lista"
+// (descadastro) que vai no rodapé de cada email de prospecção.
+const PROSPECCAO_BASE_URL = (process.env.PROSPECCAO_BASE_URL || "https://lcs-hub.vercel.app").replace(/\/$/, "");
+
 // Projeto Firebase para envio de push notifications (FCM)
 const FCM_PROJECT_ID = "lcscrm";
 
@@ -1998,14 +2002,42 @@ function checkProspeccaoSecret(req) {
 // do mês — dia par busca empresas, dia ímpar busca condomínios — assim um
 // único cron rodando todo dia já cobre os dois segmentos sem repetir sempre
 // o mesmo.
-const SEGMENTOS_PADRAO = [
-  { valor: "condominios", query: "condomínios em Porto Alegre" },
-  { valor: "empresas", query: "empresas em Porto Alegre" },
+// Cidades atendidas: Porto Alegre + Região Metropolitana.
+const CIDADES_PROSPECCAO = [
+  "Porto Alegre",
+  "Canoas",
+  "Gravataí",
+  "Cachoeirinha",
+  "Viamão",
+  "Alvorada",
+  "Esteio",
+  "Sapucaia do Sul",
+  "São Leopoldo",
+  "Novo Hamburgo",
+  "Guaíba",
+  "Eldorado do Sul",
 ];
 
+// Ciclo de 3 dias: condomínios → administradoras de condomínio → empresas.
+// A cada ciclo completo passa pra próxima cidade da lista. Assim o cron
+// diário percorre toda a região sem repetir a mesma busca.
+const SEGMENTOS_PADRAO = [
+  { valor: "condominios", termo: "condomínios" },
+  { valor: "administradoras", termo: "administradora de condomínios" },
+  { valor: "empresas", termo: "empresas" },
+];
+
+function diaDoAno() {
+  const agora = new Date();
+  const inicio = new Date(agora.getFullYear(), 0, 0);
+  return Math.floor((agora - inicio) / 86400000);
+}
+
 function segmentoDoDia() {
-  const dia = new Date().getDate(); // dia do mês (1-31)
-  return SEGMENTOS_PADRAO[dia % 2];
+  const dia = diaDoAno();
+  const seg = SEGMENTOS_PADRAO[dia % SEGMENTOS_PADRAO.length];
+  const cidade = CIDADES_PROSPECCAO[Math.floor(dia / SEGMENTOS_PADRAO.length) % CIDADES_PROSPECCAO.length];
+  return { valor: seg.valor, query: `${seg.termo} em ${cidade} RS`, cidade };
 }
 
 // --- 1) Busca de leads via Google Places -----------------------------------
@@ -2094,7 +2126,7 @@ async function rotinaBuscarLeads({ db, queryText, segmento, maxResults, origem }
 
 // --- 2) Email de apresentação via Resend ------------------------------------
 
-function montarEmailApresentacao(nomeLead) {
+function montarEmailApresentacaoEmpresas(nomeLead) {
   const saudacao = nomeLead ? `Olá, equipe ${nomeLead}!` : "Olá!";
   const subject = "LCS Terceirização — limpeza, portaria e zeladoria";
   const linkWhatsapp = `https://wa.me/${EMPRESA_WHATSAPP_NUMERO}?text=${encodeURIComponent(
@@ -2147,6 +2179,163 @@ function montarEmailApresentacao(nomeLead) {
   return { subject, html };
 }
 
+
+function escaparHtml(texto) {
+  return String(texto || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function linkDescadastro(leadId) {
+  return `${PROSPECCAO_BASE_URL}/api/whatsapp-webhook?descadastro=${encodeURIComponent(leadId || "")}`;
+}
+
+// Email novo (dez/2026) para condomínios e administradoras de condomínio.
+// HTML em tabelas com estilo inline, que é o formato que funciona no Gmail,
+// Outlook e celular.
+function montarEmailCondominios(nomeLead, segmento, leadId) {
+  const nome = escaparHtml(nomeLead || "seu condomínio");
+  const ehAdministradora = segmento === "administradoras";
+
+  const subject = ehAdministradora
+    ? `${nomeLead || "Administradora"}: limpeza, portaria e zeladoria para os seus condomínios`
+    : `${nomeLead || "Seu condomínio"}: limpeza, portaria e zeladoria com uma só empresa`;
+
+  const preheader = "Limpeza, portaria e zeladoria para condomínios de Porto Alegre e região, com contratos já adequados ao fim da escala 6x1.";
+  const faixa = ehAdministradora ? `Para a equipe da ${nome}` : `Para o síndico e o conselho do ${nome}`;
+  const apresentacao = ehAdministradora
+    ? `Sou o Anderson, diretor da <strong>LCS Terceirização</strong>. Escrevo para apresentar nossos serviços à <strong>${nome}</strong> e aos condomínios que vocês administram. Fornecemos a equipe completa, com supervisão, reposição de faltas e toda a parte trabalhista por nossa conta.`
+    : `Sou o Anderson, diretor da <strong>LCS Terceirização</strong>. Escrevo para apresentar nossos serviços ao <strong>${nome}</strong>. Fornecemos a equipe completa, com supervisão, reposição de faltas e toda a parte trabalhista por nossa conta.`;
+
+  const linkWhatsapp = `https://wa.me/${EMPRESA_WHATSAPP_NUMERO}?text=${encodeURIComponent(
+    "Olá, recebi o e-mail da LCS e gostaria de um orçamento para o condomínio."
+  )}`;
+  const linkSair = linkDescadastro(leadId);
+  const linkPdf = EMPRESA_PRESENTATION_URL
+    ? `<p style="margin:12px 0 0;font-size:13px;color:#6b7280;"><a href="${EMPRESA_PRESENTATION_URL}" target="_blank" style="color:#163a63;">Ver a apresentação institucional em PDF</a></p>`
+    : "";
+
+  const cardServico = (titulo, texto, lado) => `
+          <td width="50%" valign="top" style="padding:${lado === "esq" ? "0 6px 12px 0" : "0 0 12px 6px"};">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f4f7fb;border-radius:8px;border-left:4px solid #f5b82e;">
+              <tr><td style="padding:16px;">
+                <p style="margin:0 0 6px;font-size:16px;font-weight:bold;color:#0f2a4a;">${titulo}</p>
+                <p style="margin:0;font-size:13px;line-height:19px;color:#4b5563;">${texto}</p>
+              </td></tr>
+            </table>
+          </td>`;
+
+  const itemLista = (texto) =>
+    `<tr><td width="26" valign="top" style="color:#16a34a;font-weight:bold;">✓</td><td style="padding-bottom:8px;">${texto}</td></tr>`;
+
+  const html = `<!DOCTYPE html>
+<html lang="pt-BR">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>LCS Terceirização</title></head>
+<body style="margin:0;padding:0;background:#eef1f5;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;">${preheader}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#eef1f5;">
+<tr><td align="center" style="padding:24px 12px;">
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;background:#ffffff;border-radius:10px;overflow:hidden;">
+  <tr>
+    <td style="background:#0f2a4a;padding:26px 32px;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+        <td style="font-size:24px;font-weight:bold;color:#ffffff;letter-spacing:1px;">LCS<span style="color:#f5b82e;">.</span></td>
+        <td align="right" style="font-size:12px;color:#b9c7d8;">Terceirização de serviços<br>Porto Alegre · RS</td>
+      </tr></table>
+    </td>
+  </tr>
+  <tr>
+    <td style="background:#163a63;padding:34px 32px 30px;">
+      <p style="margin:0 0 10px;font-size:13px;color:#f5b82e;font-weight:bold;text-transform:uppercase;letter-spacing:1px;">${faixa}</p>
+      <h1 style="margin:0 0 14px;font-size:26px;line-height:32px;color:#ffffff;">Seu condomínio limpo, seguro e bem cuidado, com uma única empresa.</h1>
+      <p style="margin:0;font-size:15px;line-height:23px;color:#dbe4ef;">Há mais de 10 anos a LCS cuida de condomínios residenciais e comerciais em Porto Alegre e na Região Metropolitana.</p>
+    </td>
+  </tr>
+  <tr>
+    <td style="padding:30px 32px 6px;font-size:15px;line-height:24px;color:#374151;">
+      <p style="margin:0 0 14px;">Olá, tudo bem?</p>
+      <p style="margin:0 0 14px;">${apresentacao}</p>
+    </td>
+  </tr>
+  <tr>
+    <td style="padding:10px 32px 4px;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+        <tr>${cardServico("🧹 Limpeza", "Áreas comuns, garagens, halls e vidros, com material e rotina definidos.", "esq")}${cardServico("🛡️ Portaria", "Porteiros 12h ou 24h, controle de acesso e recebimento de encomendas.", "dir")}</tr>
+        <tr>${cardServico("🔧 Zeladoria", "Manutenção preventiva, pequenos reparos e conservação do prédio.", "esq")}${cardServico("📲 Automação de portaria", "Leitor facial, tag RFID para veículos e app de acesso com QR Code.", "dir")}</tr>
+      </table>
+    </td>
+  </tr>
+  <tr>
+    <td style="padding:8px 32px 6px;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#fff8e6;border:1px solid #f5d98a;border-radius:8px;">
+        <tr><td style="padding:18px 20px;">
+          <p style="margin:0 0 6px;font-size:15px;font-weight:bold;color:#7a5300;">⏰ Fim da escala 6x1: seu contrato já está pronto?</p>
+          <p style="margin:0;font-size:14px;line-height:21px;color:#5c4400;">Com a nova jornada em vigor a partir de 16/12/2026, muitos condomínios vão precisar rever escalas e custos. Nossos contratos já estão adequados, e montamos a melhor escala para o seu prédio sem surpresas na taxa condominial.</p>
+        </td></tr>
+      </table>
+    </td>
+  </tr>
+  <tr>
+    <td style="padding:22px 32px 4px;">
+      <p style="margin:0 0 12px;font-size:17px;font-weight:bold;color:#0f2a4a;">Por que os condomínios escolhem a LCS</p>
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="font-size:14px;line-height:21px;color:#374151;">
+        ${itemLista("Mais de 10 anos atendendo Porto Alegre e Região Metropolitana")}
+        ${itemLista("Cobertura imediata de faltas e férias, sem o posto ficar vazio")}
+        ${itemLista("Encargos trabalhistas em dia e documentação disponível ao síndico")}
+        ${itemLista("Um único contato para limpeza, portaria e zeladoria")}
+      </table>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" style="padding:22px 32px 8px;">
+      <p style="margin:0 0 16px;font-size:15px;line-height:23px;color:#374151;">Fazemos uma <strong>visita técnica e o orçamento sem custo</strong>. Basta responder este e-mail ou chamar no WhatsApp:</p>
+      <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+        <td align="center" style="background:#25d366;border-radius:8px;">
+          <a href="${linkWhatsapp}" target="_blank" style="display:inline-block;padding:15px 30px;font-size:16px;font-weight:bold;color:#ffffff;text-decoration:none;">💬 Pedir orçamento no WhatsApp</a>
+        </td>
+      </tr></table>
+      <p style="margin:14px 0 0;font-size:13px;color:#6b7280;">ou visite <a href="https://lcsterceirizacaors.com.br" target="_blank" style="color:#163a63;">lcsterceirizacaors.com.br</a></p>
+      ${linkPdf}
+    </td>
+  </tr>
+  <tr>
+    <td style="padding:26px 32px 28px;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-top:1px solid #e5e7eb;">
+        <tr><td style="padding-top:18px;font-size:14px;line-height:21px;color:#374151;">
+          Atenciosamente,<br>
+          <strong style="color:#0f2a4a;">Anderson Veloso Porto</strong><br>
+          Diretor · LCS Terceirização<br>
+          WhatsApp (51) 99889-3033 · lcs@lcsterceirizacao.com.br
+        </td></tr>
+      </table>
+    </td>
+  </tr>
+  <tr>
+    <td style="background:#f4f7fb;padding:18px 32px;font-size:11px;line-height:17px;color:#8a94a3;text-align:center;">
+      LCS Terceirização · CNPJ 19.206.146/0001-16 · Av. Juca Batista, 1700/201 · Porto Alegre/RS<br>
+      Você recebeu esta mensagem porque este contato está publicado no site ou no perfil do Google de ${nome}.<br>
+      Não quer mais receber? <a href="${linkSair}" style="color:#8a94a3;">Clique aqui para sair da lista</a>.
+    </td>
+  </tr>
+</table>
+</td></tr>
+</table>
+</body>
+</html>`;
+  return { subject, html, linkSair };
+}
+
+// Escolhe o modelo de email pelo segmento do lead.
+function montarEmailApresentacao(nomeLead, segmento, leadId) {
+  if (segmento === "condominios" || segmento === "administradoras") {
+    return montarEmailCondominios(nomeLead, segmento, leadId);
+  }
+  const email = montarEmailApresentacaoEmpresas(nomeLead);
+  return { ...email, linkSair: linkDescadastro(leadId) };
+}
+
 // --- Controle de limite diário (compartilhado entre email e WhatsApp) ------
 // Cada canal ("email" ou "whatsapp") tem seu próprio contador por dia,
 // guardado em prospeccao_limites/{canal}_{AAAA-MM-DD}. Persistido no
@@ -2164,11 +2353,11 @@ async function contadorDiario(db, canal) {
   return { ref, enviadosHoje };
 }
 
-async function enviarEmailResend({ to, nomeLead }) {
+async function enviarEmailResend({ to, nomeLead, segmento, leadId }) {
   if (!RESEND_API_KEY || !RESEND_FROM_EMAIL) {
     return { ok: false, error: "RESEND_API_KEY ou RESEND_FROM_EMAIL não configurados" };
   }
-  const { subject, html } = montarEmailApresentacao(nomeLead);
+  const { subject, html, linkSair } = montarEmailApresentacao(nomeLead, segmento, leadId);
   try {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
@@ -2179,8 +2368,14 @@ async function enviarEmailResend({ to, nomeLead }) {
       body: JSON.stringify({
         from: `${RESEND_FROM_NAME} <${RESEND_FROM_EMAIL}>`,
         to,
+        reply_to: "lcs@lcsterceirizacao.com.br",
         subject,
         html,
+        // Botão "cancelar inscrição" nativo do Gmail/Outlook — ajuda a não cair no spam.
+        headers: {
+          "List-Unsubscribe": `<${linkSair}>`,
+          "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        },
       }),
     });
     const data = await res.json();
@@ -2220,7 +2415,12 @@ async function rotinaEnviarEmails({ db, origem }) {
       semEmail++;
       continue; // sem email: vai direto pro WhatsApp na próxima etapa
     }
-    const resultado = await enviarEmailResend({ to: lead.email, nomeLead: lead.nome });
+    const resultado = await enviarEmailResend({
+      to: lead.email,
+      nomeLead: lead.nome,
+      segmento: lead.segmento,
+      leadId: leadDoc.id,
+    });
     if (resultado.ok) {
       await updateDoc(doc(db, "leads_prospeccao", leadDoc.id), {
         status: "email_enviado",
@@ -2373,7 +2573,38 @@ async function rotinaEnviarWhatsapp({ db, origem }) {
   };
 }
 
+// --- Descadastro ("sair da lista") -----------------------------------------
+// O link do rodapé do email abre esta rota. O lead passa pro status
+// "descadastrado" e nunca mais recebe email nem WhatsApp de prospecção.
+async function handleDescadastro(req, res, db) {
+  const leadId = String(req.query.descadastro || "");
+  if (leadId) {
+    try {
+      const ref = doc(db, "leads_prospeccao", leadId);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        await updateDoc(ref, { status: "descadastrado", descadastradoEm: serverTimestamp() });
+      }
+    } catch (err) {
+      console.error("Erro ao descadastrar lead:", err);
+    }
+  }
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  return res.status(200).send(`<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>LCS Terceirização</title></head>
+<body style="font-family:Arial,sans-serif;background:#eef1f5;margin:0;padding:60px 20px;text-align:center;color:#1f2937;">
+<div style="max-width:480px;margin:0 auto;background:#fff;border-radius:10px;padding:36px 28px;">
+<p style="font-size:22px;font-weight:bold;color:#0f2a4a;margin:0 0 12px;">Pronto, você saiu da lista.</p>
+<p style="font-size:15px;line-height:23px;margin:0;">Não enviaremos mais mensagens de apresentação da LCS Terceirização para este contato.</p>
+</div></body></html>`);
+}
+
 export default async function handler(req, res) {
+  // Link "sair da lista" do email de prospecção (GET pelo navegador ou
+  // POST do botão de cancelar inscrição do Gmail/Outlook).
+  if (req.query?.descadastro) {
+    return handleDescadastro(req, res, getDb());
+  }
+
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method not allowed" });
   }
@@ -2415,8 +2646,9 @@ export default async function handler(req, res) {
   // Protegido por header "x-prospeccao-secret" (variável PROSPECCAO_SECRET).
   // Chamadas esperadas (ex: via cron-job.org, method POST):
   //   { action: "prospeccao_buscar" }   → SEM query/segmento, alterna
-  //     sozinho entre "condomínios" e "empresas" dependendo do dia do mês
-  //     (par = empresas, ímpar = condomínios). Ideal pra automação diária:
+  //     sozinho num ciclo de 3 dias (condomínios → administradoras →
+  //     empresas) e troca de cidade da Região Metropolitana a cada ciclo.
+  //     Ideal pra automação diária:
   //     um cron só, rodando todo dia, sem precisar escolher nada.
   //   { action: "prospeccao_buscar", query: "...", segmento: "...", maxResults: 20 }
   //     → uso manual (ex: o botão "Buscar leads" do app), força um segmento
@@ -2445,7 +2677,7 @@ export default async function handler(req, res) {
           maxResults: maxResults || 5,
           origem,
         });
-        return res.status(200).json({ ...resultado, segmentoUsado: segmento });
+        return res.status(200).json({ ...resultado, segmentoUsado: segmento, buscaUsada: queryText });
       }
       if (req.body.action === "prospeccao_email") {
         const resultado = await rotinaEnviarEmails({ db, origem });
