@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { doc, serverTimestamp, updateDoc } from "firebase/firestore";
 import { db } from "../firebase/config";
+import { chamarHub } from "../services/hubApi";
 import { useLeadsProspeccao } from "../prospeccao/useLeadsProspeccao";
 
 // ============================================================================
@@ -14,9 +15,7 @@ import { useLeadsProspeccao } from "../prospeccao/useLeadsProspeccao";
 //   3. Enviar WhatsApp    → action: "prospeccao_whatsapp" (só quem interagiu
 //      com o email, máx. 5/dia)
 //
-// Precisa da variável VITE_PROSPECCAO_SECRET configurada na Vercel com o
-// MESMO valor de PROSPECCAO_SECRET (mesmo padrão já usado pra Evolution API:
-// uma versão com prefixo VITE_ pro navegador, outra sem prefixo pro servidor).
+// O servidor confere a sessão de quem está logado no Hub.
 // ============================================================================
 
 const SEGMENTOS = [
@@ -39,20 +38,6 @@ const CIDADES = [
   "Guaíba",
   "Eldorado do Sul",
 ];
-
-async function chamarProspeccao(action, extra = {}) {
-  const resp = await fetch("/api/whatsapp-webhook", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-prospeccao-secret": import.meta.env.VITE_PROSPECCAO_SECRET || "",
-    },
-    body: JSON.stringify({ action, ...extra }),
-  });
-  const data = await resp.json();
-  if (!resp.ok) throw new Error(data?.error || "Falha na requisição (" + resp.status + ")");
-  return data;
-}
 
 function ResultadoBox({ resultado }) {
   if (!resultado) return null;
@@ -156,7 +141,7 @@ function telefoneLegivel(numero) {
 
 function Responderam({ leads, loading, error }) {
   const [erro, setErro] = useState("");
-  const ms = (t) => t?.toMillis?.() || Date.now();
+  const ms = (t) => t?.toMillis?.() ?? Number.MAX_SAFE_INTEGER; // sem data = acabou de chegar
   const responderam = leads
     .filter((l) => l.respondeuEm)
     .sort((a, b) => Boolean(a.atendidoEm) - Boolean(b.atendidoEm) || ms(b.ultimaRespostaEm) - ms(a.ultimaRespostaEm));
@@ -271,7 +256,7 @@ export default function ProspeccaoModule() {
     setStatusBusca("loading");
     setErro("");
     try {
-      const data = await chamarProspeccao("prospeccao_buscar", {
+      const data = await chamarHub("prospeccao_buscar", {
         query: `${segmentoAtual.termo} em ${cidade} RS`,
         segmento: segmentoAtual.valor,
         maxResults: 20,
@@ -289,7 +274,7 @@ export default function ProspeccaoModule() {
     setStatusEmail("loading");
     setErro("");
     try {
-      const data = await chamarProspeccao("prospeccao_email", { origem: "manual" });
+      const data = await chamarHub("prospeccao_email", { origem: "manual" });
       setResultEmail(data);
       setStatusEmail("done");
     } catch (e) {
@@ -302,7 +287,7 @@ export default function ProspeccaoModule() {
     setStatusWhats("loading");
     setErro("");
     try {
-      const data = await chamarProspeccao("prospeccao_whatsapp", { origem: "manual" });
+      const data = await chamarHub("prospeccao_whatsapp", { origem: "manual" });
       setResultWhats(data);
       setStatusWhats("done");
     } catch (e) {

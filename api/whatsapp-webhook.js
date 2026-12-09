@@ -41,6 +41,7 @@ import {
 } from "firebase/firestore";
 import { put } from "@vercel/blob";
 import { detectStatusFromMessage, canAutoReclassify } from "../lib/classifyMessage.js";
+import { handleHubLogin, usuarioDoHub } from "../lib/hubAuth.js";
 import { GoogleAuth } from "google-auth-library";
 
 const firebaseConfig = {
@@ -56,7 +57,7 @@ const EVOLUTION_BASE_URL =
   process.env.EVOLUTION_BASE_URL ||
   "https://evolution-api-production-7c15.up.railway.app";
 const EVOLUTION_INSTANCE = process.env.EVOLUTION_INSTANCE || "lcs_crm";
-const EVOLUTION_TOKEN = process.env.EVOLUTION_TOKEN || "833e1efbd3e377537bf10ce7aa61120401d1e420bea7dbd7698b6ca1904379de";
+const EVOLUTION_TOKEN = process.env.EVOLUTION_TOKEN || "";
 
 // URL pública (Vercel Blob) do PDF de apresentação da empresa, enviado
 // automaticamente ao final do fluxo de orçamento.
@@ -2736,6 +2737,37 @@ async function handleDescadastro(req, res, db) {
 </div></body></html>`);
 }
 
+// --- Envio de WhatsApp pelo painel (CRM) -------------------------------------
+async function handleHubWhatsapp(req, res) {
+  if (!(await usuarioDoHub(req))) {
+    return res.status(401).json({ error: "Sessão expirada. Entre de novo no Hub." });
+  }
+  const { action, number, text, audio } = req.body;
+  const rotas = {
+    hub_enviar_texto: ["message/sendText", { number, text }],
+    hub_enviar_audio: ["message/sendWhatsAppAudio", { number, audio, encoding: true }],
+    hub_status: ["instance/connectionState", null],
+  };
+  if (!Object.hasOwn(rotas, action)) return res.status(400).json({ error: "Ação desconhecida" });
+  const [caminho, corpo] = rotas[action];
+  if (corpo && (!/^\d{12,13}$/.test(String(number || "")) || !(text || audio))) {
+    return res.status(400).json({ error: "Número ou mensagem inválidos" });
+  }
+  try {
+    const r = await fetch(`${EVOLUTION_BASE_URL}/${caminho}/${EVOLUTION_INSTANCE}`, {
+      method: corpo ? "POST" : "GET",
+      headers: { "Content-Type": "application/json", apikey: EVOLUTION_TOKEN },
+      ...(corpo ? { body: JSON.stringify(corpo) } : {}),
+    });
+    const data = await r.json();
+    if (!r.ok) return res.status(502).json({ error: data?.message || "Erro ao enviar pelo WhatsApp" });
+    return res.status(200).json(data);
+  } catch (err) {
+    console.error("Erro no envio pelo painel:", err);
+    return res.status(502).json({ error: "WhatsApp fora do ar. Tente de novo." });
+  }
+}
+
 export default async function handler(req, res) {
   // Link "sair da lista" do email de prospecção (GET pelo navegador ou
   // POST do botão de cancelar inscrição do Gmail/Outlook).
@@ -2755,6 +2787,11 @@ export default async function handler(req, res) {
   // --------------------------------------------------------------------
   if (typeof req.body?.type === "string" && req.body.type.startsWith("email.")) {
     return handleResendWebhook(req, res, getDb());
+  }
+
+  if (req.body?.action === "hub_login") return handleHubLogin(req, res);
+  if (typeof req.body?.action === "string" && req.body.action.startsWith("hub_")) {
+    return handleHubWhatsapp(req, res);
   }
 
   // --------------------------------------------------------------------
@@ -2795,7 +2832,8 @@ export default async function handler(req, res) {
   //   { action: "prospeccao_whatsapp" }  (só manda pra quem interagiu com o email)
   // --------------------------------------------------------------------
   if (req.body?.action?.startsWith("prospeccao_")) {
-    if (!checkProspeccaoSecret(req)) {
+    // Painel entra com a sessão do login; o cron continua com o segredo.
+    if (!(await usuarioDoHub(req)) && !checkProspeccaoSecret(req)) {
       return res.status(401).json({ error: "x-prospeccao-secret inválido ou ausente" });
     }
     const db = getDb();
