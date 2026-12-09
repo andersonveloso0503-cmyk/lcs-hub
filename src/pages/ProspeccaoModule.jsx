@@ -1,4 +1,6 @@
 import React, { useState } from "react";
+import { doc, serverTimestamp, updateDoc } from "firebase/firestore";
+import { db } from "../firebase/config";
 import { useLeadsProspeccao } from "../prospeccao/useLeadsProspeccao";
 
 // ============================================================================
@@ -90,6 +92,8 @@ const STATUS_INFO = {
   novo: { label: "Novo", bg: "#EEF2F5", cor: "#5A6B7A" },
   email_enviado: { label: "Email enviado", bg: "#E6F1FB", cor: "#185FA5" },
   whatsapp_enviado: { label: "WhatsApp enviado", bg: "#E1F5EE", cor: "#0F6E56" },
+  respondeu: { label: "Respondeu", bg: "#FFF1D6", cor: "#8A5A00" },
+  descadastrado: { label: "Saiu da lista", bg: "#FCEBEB", cor: "#B3261E" },
 };
 
 function StatusBadge({ status }) {
@@ -144,8 +148,68 @@ function OrigemBadge({ lead }) {
   );
 }
 
-function TabelaLeads() {
-  const { leads, loading, error } = useLeadsProspeccao();
+function telefoneLegivel(numero) {
+  const d = String(numero || "").replace(/\D/g, "").replace(/^55(?=\d{10,11}$)/, "");
+  if (d.length < 10) return numero || "—";
+  return `(${d.slice(0, 2)}) ${d.slice(2, -4)}-${d.slice(-4)}`;
+}
+
+function Responderam({ leads, loading, error }) {
+  const [erro, setErro] = useState("");
+  const ms = (t) => t?.toMillis?.() || Date.now();
+  const responderam = leads
+    .filter((l) => l.respondeuEm)
+    .sort((a, b) => Boolean(a.atendidoEm) - Boolean(b.atendidoEm) || ms(b.ultimaRespostaEm) - ms(a.ultimaRespostaEm));
+  const aguardando = responderam.filter((l) => !l.atendidoEm).length;
+
+  async function alternarAtendido(lead) {
+    setErro("");
+    try {
+      await updateDoc(doc(db, "leads_prospeccao", lead.id), {
+        atendidoEm: lead.atendidoEm ? null : serverTimestamp(),
+      });
+    } catch (e) {
+      setErro(e.message);
+    }
+  }
+
+  return (
+    <section style={{ ...styles.card, ...styles.cardResponderam }}>
+      <h2 style={styles.h2}>
+        Responderam <span style={styles.contador}>{aguardando}</span>
+      </h2>
+      <p style={styles.helperText}>
+        O menu automático fica pausado nessas conversas. Responda pelo WhatsApp da LCS ou pelo CRM.
+      </p>
+      {erro && <p style={styles.errorText}>Não deu pra salvar: {erro}</p>}
+      {loading && <p style={styles.helperText}>Carregando…</p>}
+      {error && <p style={styles.errorText}>Erro ao carregar: {error}</p>}
+      {!loading && !error && responderam.length === 0 && (
+        <p style={{ ...styles.helperText, margin: 0 }}>Ninguém respondeu ainda. Quando responder, aparece aqui.</p>
+      )}
+      {responderam.map((lead) => (
+        <div key={lead.id} style={{ ...styles.resposta, opacity: lead.atendidoEm ? 0.6 : 1 }}>
+          <div style={styles.respostaTopo}>
+            <strong>{lead.nome || "—"}</strong>
+            <span style={styles.respostaData}>{formatarData(lead.ultimaRespostaEm)}</span>
+          </div>
+          <p style={styles.respostaTexto}>“{lead.ultimaResposta || "—"}”</p>
+          {lead.respostaTalvezAutomatica && (
+            <p style={styles.respostaData}>Pode ser mensagem automática deles.</p>
+          )}
+          <div style={styles.respostaRodape}>
+            <span>{telefoneLegivel(lead.telefoneResposta || lead.telefone)}</span>
+            <button onClick={() => alternarAtendido(lead)} style={styles.atendidoBtn}>
+              {lead.atendidoEm ? "✓ Atendido (desfazer)" : "Marcar como atendido"}
+            </button>
+          </div>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+function TabelaLeads({ leads, loading, error }) {
 
   if (loading) return <p style={styles.helperText}>Carregando leads…</p>;
   if (error) return <p style={styles.errorText}>Erro ao carregar leads: {error}</p>;
@@ -190,6 +254,7 @@ function TabelaLeads() {
 }
 
 export default function ProspeccaoModule() {
+  const dadosLeads = useLeadsProspeccao();
   const [segmento, setSegmento] = useState(SEGMENTOS[0].valor);
   const [cidade, setCidade] = useState(CIDADES[0]);
   const [statusBusca, setStatusBusca] = useState("idle"); // idle | loading | done | error
@@ -259,6 +324,8 @@ export default function ProspeccaoModule() {
       </header>
 
       {erro && <p style={styles.errorText}>Deu erro: {erro}</p>}
+
+      <Responderam {...dadosLeads} />
 
       <section style={styles.card}>
         <h2 style={styles.h2}>1. Buscar leads</h2>
@@ -340,7 +407,7 @@ export default function ProspeccaoModule() {
       <section style={styles.card}>
         <h2 style={styles.h2}>Leads e status</h2>
         <p style={styles.helperText}>Atualiza em tempo real, igual o resto do CRM.</p>
-        <TabelaLeads />
+        <TabelaLeads {...dadosLeads} />
       </section>
     </div>
   );
@@ -372,6 +439,40 @@ const styles = {
     padding: 24,
     marginBottom: 20,
     boxShadow: "0 1px 2px rgba(20,30,40,0.04)",
+  },
+  cardResponderam: { borderColor: "#E8B34B" },
+  contador: {
+    display: "inline-block",
+    minWidth: 14,
+    textAlign: "center",
+    padding: "2px 8px",
+    marginLeft: 6,
+    borderRadius: 999,
+    background: "#FFF1D6",
+    color: "#8A5A00",
+    fontSize: 13,
+  },
+  resposta: { borderTop: "1px solid #EEF2F5", padding: "14px 0" },
+  respostaTopo: { display: "flex", justifyContent: "space-between", gap: 12, fontSize: 14 },
+  respostaData: { fontSize: 12, color: "#5A6B7A", whiteSpace: "nowrap", margin: "0 0 8px" },
+  respostaTexto: { fontSize: 14, lineHeight: 1.5, margin: "6px 0 10px", overflowWrap: "anywhere" },
+  respostaRodape: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+    fontSize: 13,
+  },
+  atendidoBtn: {
+    background: "#FFFFFF",
+    color: "#1A4763",
+    border: "1px solid #DCE3E8",
+    borderRadius: 10,
+    padding: "10px 14px",
+    fontSize: 13,
+    fontWeight: 600,
+    cursor: "pointer",
   },
   h2: { fontSize: 16, fontWeight: 700, margin: "0 0 12px", color: "#13202E" },
   helperText: { fontSize: 13, color: "#5A6B7A", margin: "0 0 14px", lineHeight: 1.5 },

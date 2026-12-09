@@ -36,6 +36,7 @@ import {
   getDoc,
   setDoc,
   deleteDoc,
+  runTransaction,
   increment,
 } from "firebase/firestore";
 import { put } from "@vercel/blob";
@@ -2130,7 +2131,7 @@ function montarEmailApresentacaoEmpresas(nomeLead) {
   const saudacao = nomeLead ? `Olá, equipe ${nomeLead}!` : "Olá!";
   const subject = "LCS Terceirização — limpeza, portaria e zeladoria";
   const linkWhatsapp = `https://wa.me/${EMPRESA_WHATSAPP_NUMERO}?text=${encodeURIComponent(
-    "Olá! Recebi o email da LCS Terceirização e gostaria de saber mais."
+    `Olá! Recebi o email da LCS${nomeLead ? ` (${nomeLead})` : ""} e gostaria de saber mais.`
   )}`;
   // Copy simples de propósito — ajuste o texto abaixo à vontade.
   const html = `
@@ -2210,7 +2211,7 @@ function montarEmailCondominios(nomeLead, segmento, leadId) {
     : `Sou o Anderson, diretor da <strong>LCS Terceirização</strong>. Escrevo para apresentar nossos serviços ao <strong>${nome}</strong>. Fornecemos a equipe completa, com supervisão, reposição de faltas e toda a parte trabalhista por nossa conta.`;
 
   const linkWhatsapp = `https://wa.me/${EMPRESA_WHATSAPP_NUMERO}?text=${encodeURIComponent(
-    "Olá, recebi o e-mail da LCS e gostaria de um orçamento para o condomínio."
+    `Olá, recebi o e-mail da LCS${nomeLead ? ` (${nomeLead})` : ""} e gostaria de um orçamento para o condomínio.`
   )}`;
   const linkSair = linkDescadastro(leadId);
   const linkPdf = EMPRESA_PRESENTATION_URL
@@ -2411,6 +2412,7 @@ async function rotinaEnviarEmails({ db, origem }) {
     if (enviados - enviadosHoje >= vagasHoje) break; // bateu o limite de hoje
 
     const lead = leadDoc.data();
+    if (lead.respondeuEm) continue; // já respondeu: daqui pra frente é atendimento humano
     if (!lead.email) {
       semEmail++;
       continue; // sem email: vai direto pro WhatsApp na próxima etapa
@@ -2531,6 +2533,7 @@ async function rotinaEnviarWhatsapp({ db, origem }) {
 
   for (const { id, lead } of candidatos) {
     if (enviados - enviadosHoje >= vagasHoje) break; // bateu o limite de hoje
+    if (lead.respondeuEm) continue; // já respondeu: daqui pra frente é atendimento humano
     avaliados++;
 
     if (!lead.telefone) {
@@ -2539,6 +2542,13 @@ async function rotinaEnviarWhatsapp({ db, origem }) {
     }
     const resultado = await sendText(lead.telefone, montarMensagemWhatsappProspeccao(lead.nome));
     if (resultado.ok) {
+      // Grava antes de mandar o PDF: se o lead responder na hora, a resposta
+      // já encontra o lead marcado como abordado.
+      await updateDoc(doc(db, "leads_prospeccao", id), {
+        status: "whatsapp_enviado",
+        whatsappEnviadoEm: serverTimestamp(),
+        origemWhatsapp: origem || "desconhecida",
+      });
       if (EMPRESA_PRESENTATION_URL) {
         await sendDocumentFromUrl(
           lead.telefone,
@@ -2547,11 +2557,6 @@ async function rotinaEnviarWhatsapp({ db, origem }) {
           "Nossa apresentação institucional"
         );
       }
-      await updateDoc(doc(db, "leads_prospeccao", id), {
-        status: "whatsapp_enviado",
-        whatsappEnviadoEm: serverTimestamp(),
-        origemWhatsapp: origem || "desconhecida",
-      });
       enviados++;
       await setDoc(limiteRef, { enviados, atualizadoEm: serverTimestamp() }, { merge: true });
       // Pausa entre envios pra reduzir o risco de o número ser sinalizado
@@ -2571,6 +2576,139 @@ async function rotinaEnviarWhatsapp({ db, origem }) {
     semTelefone,
     falhas,
   };
+}
+
+// --- 4) Resposta do lead ----------------------------------------------------
+// Quando um lead abordado responde no WhatsApp (ou clica no botão de WhatsApp
+// do email), o lead vai pra lista "Responderam" da tela de Prospecção, o menu
+// automático é pausado nessa conversa e o Anderson recebe um aviso.
+
+// Quem recebe o aviso. Aceita mais de um número, separados por vírgula.
+const PROSPECCAO_AVISO_WHATSAPP =
+  process.env.PROSPECCAO_AVISO_WHATSAPP || process.env.ADMIN_FINANCEIRO_WHATSAPP || "";
+
+// Resposta que chega menos de 1 minuto depois do nosso envio costuma ser a
+// saudação automática do WhatsApp Business do lead.
+const JANELA_RESPOSTA_AUTOMATICA_MS = 60 * 1000;
+
+// O Google salva o telefone formatado ("+55 51 99999-8888") e o WhatsApp manda
+// só dígitos, às vezes sem o 9. Gera as formas possíveis do mesmo número.
+function variantesTelefone(phone) {
+  let d = String(phone || "").replace(/\D/g, "");
+  if (d.length >= 12 && d.startsWith("55")) d = d.slice(2);
+  if (d.length !== 10 && d.length !== 11) return [];
+  const ddd = d.slice(0, 2);
+  const numero = d.slice(2);
+  const numeros = [numero];
+  if (numero.length === 9) numeros.push(numero.slice(1));
+  else numeros.push("9" + numero);
+  return numeros.flatMap((n) => {
+    const f = `${n.slice(0, -4)}-${n.slice(-4)}`;
+    return [`+55 ${ddd} ${f}`, `(${ddd}) ${f}`, `55${ddd}${n}`];
+  });
+}
+
+function veioDoEmailProspeccao(texto) {
+  return /recebi o e-?mail da lcs/i.test(texto || "");
+}
+
+async function encontrarLeadQueRespondeu(db, { phone, pushName, texto }) {
+  const leadsRef = collection(db, "leads_prospeccao");
+  const abordado = (d) => Boolean(d.data().emailEnviadoEm || d.data().whatsappEnviadoEm || d.data().respondeuEm);
+
+  const variantes = variantesTelefone(phone);
+  if (variantes.length === 0) return null;
+
+  const porTelefone = await getDocs(query(leadsRef, where("telefone", "in", variantes)));
+  const achado = porTelefone.docs.find(abordado);
+  if (achado) return achado.ref;
+
+  // Já respondeu antes por um número diferente do que está no Google.
+  const porResposta = await getDocs(query(leadsRef, where("telefoneResposta", "==", phone), limit(1)));
+  if (!porResposta.empty) return porResposta.docs[0].ref;
+
+  if (!veioDoEmailProspeccao(texto)) return null;
+
+  // Clicou no botão do email: o nome do lead vem entre parênteses na mensagem.
+  const nome = texto.match(/da lcs \((.+)\) e gostaria/i)?.[1];
+  if (nome) {
+    const porNome = await getDocs(query(leadsRef, where("nome", "==", nome)));
+    const abordados = porNome.docs.filter(abordado);
+    if (abordados.length === 1) return abordados[0].ref;
+  }
+
+  // Emails antigos não levavam o nome: registra como lead novo já respondido.
+  const ref = doc(db, "leads_prospeccao", `wa_${phone}`);
+  await setDoc(
+    ref,
+    {
+      nome: nome || pushName || "Contato vindo do email",
+      telefone: null,
+      email: null,
+      origemBusca: "email",
+      status: "respondeu",
+      criadoEm: serverTimestamp(),
+    },
+    { merge: true }
+  );
+  return ref;
+}
+
+async function registrarRespostaProspeccao({ db, phone, pushName, texto, contactStatus }) {
+  // Quem já é cliente ou funcionário não é resposta de prospecção.
+  if (["cliente", "contrato", "funcionario"].includes(contactStatus)) return;
+
+  const leadRef = await encontrarLeadQueRespondeu(db, { phone, pushName, texto });
+  if (!leadRef) return;
+
+  // Transação: se o lead mandar várias mensagens seguidas, só uma gera aviso.
+  const r = await runTransaction(db, async (tx) => {
+    const lead = (await tx.get(leadRef)).data() || {};
+    const enviadoMs = lead.whatsappEnviadoEm?.toMillis?.() || 0;
+    const talvezAutomatica = enviadoMs > 0 && Date.now() - enviadoMs < JANELA_RESPOSTA_AUTOMATICA_MS;
+    const primeira = !lead.respondeuEm;
+    // Se a primeira parecia automática, avisa de novo na primeira de verdade.
+    const avisar = primeira || (lead.respostaTalvezAutomatica === true && !talvezAutomatica);
+
+    const dados = {
+      ultimaResposta: String(texto || "").slice(0, 500),
+      ultimaRespostaEm: serverTimestamp(),
+      telefoneResposta: phone,
+    };
+    if (primeira) {
+      dados.respondeuEm = serverTimestamp();
+      if (lead.status !== "descadastrado") dados.status = "respondeu";
+    }
+    if (avisar) {
+      dados.respostaTalvezAutomatica = talvezAutomatica;
+      dados.atendidoEm = null;
+    }
+    tx.set(leadRef, dados, { merge: true });
+    return { primeira, avisar, talvezAutomatica, nome: lead.nome || pushName || "Lead" };
+  });
+
+  if (r.primeira) {
+    await setDoc(
+      doc(db, "bot_state", phone),
+      { menu: "main", step: 0, data: {}, paused: true, pausedReason: "respondeu_prospeccao", updatedAt: serverTimestamp() },
+      { merge: true }
+    );
+  }
+  if (!r.avisar) return;
+
+  const aviso =
+    `🎯 *Resposta da prospecção!*\n\n` +
+    `*${r.nome}*\n` +
+    (pushName && pushName !== r.nome ? `Contato: ${pushName}\n` : "") +
+    `WhatsApp: ${formatarTelefoneExibicao(phone)}\n\n` +
+    `💬 "${String(texto || "").slice(0, 500)}"\n\n` +
+    (r.talvezAutomatica ? `⚠️ Chegou logo após o envio, pode ser mensagem automática deles.\n\n` : "") +
+    `O menu automático está pausado. Responda pelo WhatsApp da LCS.`;
+  for (const numero of PROSPECCAO_AVISO_WHATSAPP.split(",").map((n) => n.trim()).filter(Boolean)) {
+    const envio = await sendText(numero, aviso);
+    if (!envio.ok) console.error("Falha ao avisar resposta da prospecção:", envio.error);
+  }
+  if (!PROSPECCAO_AVISO_WHATSAPP) console.error("Resposta da prospecção sem número de aviso configurado.");
 }
 
 // --- Descadastro ("sair da lista") -----------------------------------------
@@ -2904,6 +3042,23 @@ export default async function handler(req, res) {
           }
         } catch (fiscalErr) {
           console.error("Erro ao encaminhar documento pro fiscal:", fiscalErr);
+        }
+      }
+
+      // Resposta de lead da prospecção: marca, pausa o menu e avisa. Vem antes
+      // do bot, pra ele já encontrar a conversa pausada.
+      if (!remoteJid.endsWith("@g.us")) {
+        try {
+          const contatoAtual = await findContactByPhone(db, phone);
+          await registrarRespostaProspeccao({
+            db,
+            phone,
+            pushName,
+            texto: messageDoc.text,
+            contactStatus: contatoAtual?.status || "",
+          });
+        } catch (prospErr) {
+          console.error("Erro ao registrar resposta da prospecção:", prospErr);
         }
       }
 
