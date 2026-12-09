@@ -1,36 +1,36 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { onIdTokenChanged, signInWithCustomToken, signOut } from "firebase/auth";
+import { auth } from "../firebase/auth";
+import { chamarHub } from "../services/hubApi";
 import { AuthContext } from "./authContextDef";
 
-const ADMIN_PASSWORD = "invictos2015"; // mesmo padrão usado nos outros apps LCS
-const STORAGE_KEY = "lcs_hub_auth";
-
-function readInitialAuth() {
-  try {
-    return localStorage.getItem(STORAGE_KEY) === "true";
-  } catch {
-    return false;
-  }
-}
-
 export function AuthProvider({ children }) {
-  const [isAuthenticated, setIsAuthenticated] = useState(readInitialAuth);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [loading, setLoading] = useState(true);
 
-  function login(password) {
-    if (password === ADMIN_PASSWORD) {
-      localStorage.setItem(STORAGE_KEY, "true");
-      setIsAuthenticated(true);
-      return true;
-    }
-    return false;
-  }
+  useEffect(
+    () =>
+      onIdTokenChanged(auth, async (user) => {
+        let ok = false;
+        try {
+          ok = user ? (await user.getIdTokenResult()).claims.hub === true : false;
+        } catch {
+          ok = false;
+        }
+        setIsAuthenticated(ok);
+        setLoading(false);
+      }),
+    []
+  );
 
-  function logout() {
-    localStorage.removeItem(STORAGE_KEY);
-    setIsAuthenticated(false);
+  // Lança erro com a mensagem pra tela quando a senha não confere.
+  async function login(senha) {
+    const { token } = await chamarHub("hub_login", { senha });
+    await signInWithCustomToken(auth, token);
   }
 
   return (
-    <AuthContext.Provider value={{ isAuthenticated, loading: false, login, logout }}>
+    <AuthContext.Provider value={{ isAuthenticated, loading, login, logout: () => signOut(auth) }}>
       {children}
     </AuthContext.Provider>
   );

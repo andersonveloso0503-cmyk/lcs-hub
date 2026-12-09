@@ -5,14 +5,20 @@ import { Lock } from "lucide-react";
 export default function LoginScreen() {
   const { login } = useAuth();
   const [password, setPassword] = useState("");
-  const [error, setError] = useState(false);
+  const [error, setError] = useState("");
+  const [entrando, setEntrando] = useState(false);
 
-  function handleSubmit(e) {
+  async function handleSubmit(e) {
     e.preventDefault();
-    const ok = login(password);
-    if (!ok) {
-      setError(true);
+    setEntrando(true);
+    setError("");
+    try {
+      await login(password);
+    } catch (err) {
+      setError(err.message || "Não deu pra entrar. Tente novamente.");
       setPassword("");
+    } finally {
+      setEntrando(false);
     }
   }
 
@@ -31,12 +37,12 @@ export default function LoginScreen() {
             value={password}
             onChange={(e) => {
               setPassword(e.target.value);
-              setError(false);
+              setError("");
             }}
             autoFocus
           />
-          {error && <span className="login-error">Senha incorreta. Tente novamente.</span>}
-          <button type="submit">Entrar</button>
+          {error && <span className="login-error">{error}</span>}
+          <button type="submit" disabled={entrando}>{entrando ? "Entrando…" : "Entrar"}</button>
         </form>
       </div>
     </div>
