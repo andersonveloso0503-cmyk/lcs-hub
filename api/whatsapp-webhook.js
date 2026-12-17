@@ -993,6 +993,56 @@ async function sendText(toPhone, text) {
   }
 }
 
+// ── Pedido de avaliação no Google ─────────────────────────────────────
+const AVALIACAO_MAX_POR_ENVIO = 10;
+const AVALIACAO_INTERVALO_DIAS = 60;
+
+function primeiroNome(nome) {
+  const n = String(nome || "").trim().split(/\s+/)[0] || "";
+  return n ? n.charAt(0).toUpperCase() + n.slice(1).toLowerCase() : "";
+}
+
+async function rotinaPedirAvaliacao({ db, contactIds, link, mensagem, forcar }) {
+  const ids = Array.isArray(contactIds) ? [...new Set(contactIds)].slice(0, AVALIACAO_MAX_POR_ENVIO) : [];
+  if (!ids.length) throw new Error("Nenhum cliente selecionado.");
+  const url = String(link || "").trim();
+  if (!/^https:\/\//.test(url)) throw new Error("Informe o link de avaliação do Google (começando com https://).");
+  const modelo = String(mensagem || "").trim();
+  if (!modelo.includes("{link}")) throw new Error("A mensagem precisa ter {link} para o cliente clicar.");
+
+  const limiteMs = Date.now() - AVALIACAO_INTERVALO_DIAS * 24 * 60 * 60 * 1000;
+  const r = { enviados: 0, jaPedidoRecente: 0, semWhatsapp: 0, falhas: 0, detalhes: [] };
+
+  for (const id of ids) {
+    const ref = doc(db, "contacts", id);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) { r.falhas++; r.detalhes.push({ id, erro: "contato não encontrado" }); continue; }
+    const c = snap.data();
+    const fone = c.whatsapp || c.phone;
+    if (!fone) { r.semWhatsapp++; r.detalhes.push({ id, nome: c.name, erro: "sem WhatsApp" }); continue; }
+    const ultimo = c.avaliacaoPedidaEm?.toMillis?.() || 0;
+    if (!forcar && ultimo > limiteMs) { r.jaPedidoRecente++; r.detalhes.push({ id, nome: c.name, erro: "já pedido nos últimos 60 dias" }); continue; }
+
+    const nome = primeiroNome(c.name);
+    const texto = modelo
+      .replaceAll("{nome}", nome || "tudo bem")
+      .replaceAll("{empresa}", c.company || "seu condomínio")
+      .replaceAll("{link}", url);
+
+    const envio = await sendText(fone, texto);
+    if (!envio.ok) { r.falhas++; r.detalhes.push({ id, nome: c.name, erro: envio.error }); continue; }
+
+    await updateDoc(ref, {
+      avaliacaoPedidaEm: serverTimestamp(),
+      avaliacaoPedidaVezes: increment(1),
+      lastContactAt: serverTimestamp(),
+    });
+    r.enviados++;
+    r.detalhes.push({ id, nome: c.name, ok: true });
+  }
+  return r;
+}
+
 async function sendTextGrupo(groupJid, text) {
   try {
     const res = await fetch(`${EVOLUTION_BASE_URL}/message/sendText/${EVOLUTION_INSTANCE}`, {
@@ -2867,6 +2917,25 @@ export default async function handler(req, res) {
     } catch (err) {
       console.error("Erro na prospecção ativa:", err);
       return res.status(500).json({ error: err.message || "Erro na prospecção ativa." });
+    }
+  }
+
+  // --------------------------------------------------------------------
+  // ROTEAMENTO: Pedido de avaliação no Google (tela "Avaliações" do Hub)
+  //   { action: "avaliacao_enviar", contactIds: [...], link, mensagem }
+  // Só o painel logado pode chamar. Manda no máx. AVALIACAO_MAX_POR_ENVIO
+  // mensagens por clique, e pula quem já recebeu pedido nos últimos 60 dias.
+  // --------------------------------------------------------------------
+  if (req.body?.action === "avaliacao_enviar") {
+    if (!(await usuarioDoHub(req))) {
+      return res.status(401).json({ error: "Faça login no Hub para enviar." });
+    }
+    try {
+      const resultado = await rotinaPedirAvaliacao({ db: getDb(), ...req.body });
+      return res.status(200).json(resultado);
+    } catch (err) {
+      console.error("Erro no pedido de avaliação:", err);
+      return res.status(500).json({ error: err.message || "Erro ao pedir avaliação." });
     }
   }
 

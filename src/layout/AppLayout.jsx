@@ -7,6 +7,7 @@ import {
   FileText,
   UserPlus,
   Wallet,
+  Star,
   LogOut,
 } from "lucide-react";
 import { useAuth } from "../context/useAuth";
@@ -18,6 +19,7 @@ const NAV_ITEMS = [
   { to: "/blog", label: "Blog", icon: FileText },
   { to: "/prospeccao", label: "Prospecção", icon: UserPlus },
   { to: "/financeiro", label: "Financeiro", icon: Wallet },
+  { to: "/avaliacoes", label: "Avaliações", icon: Star },
 ];
 export default function AppLayout() {
   const { logout } = useAuth();
