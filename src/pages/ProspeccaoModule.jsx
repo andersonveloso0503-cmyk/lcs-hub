@@ -19,8 +19,8 @@ import { useLeadsProspeccao } from "../prospeccao/useLeadsProspeccao";
 // ============================================================================
 
 const SEGMENTOS = [
-  { valor: "condominios", label: "Condomínios", termo: "condomínios" },
   { valor: "administradoras", label: "Administradoras de condomínio", termo: "administradora de condomínios" },
+  { valor: "condominios", label: "Condomínios", termo: "condomínios" },
   { valor: "empresas", label: "Empresas / escritórios", termo: "empresas" },
 ];
 
@@ -69,7 +69,8 @@ const TRADUCOES = {
   enviadosHojeNoTotal: "Total enviado hoje",
   limite: "Limite diário",
   semEmail: "Sem email cadastrado",
-  semTelefone: "Sem telefone cadastrado",
+  semTelefone: "Só por ligação (sem celular/WhatsApp)",
+  semWhatsapp: "Número sem WhatsApp",
   falhas: "Falhas no envio",
 };
 
@@ -77,6 +78,7 @@ const STATUS_INFO = {
   novo: { label: "Novo", bg: "#EEF2F5", cor: "#5A6B7A" },
   email_enviado: { label: "Email enviado", bg: "#E6F1FB", cor: "#185FA5" },
   whatsapp_enviado: { label: "WhatsApp enviado", bg: "#E1F5EE", cor: "#0F6E56" },
+  ligar: { label: "📞 Ligar", bg: "#F1EAFB", cor: "#5B2E9E" },
   respondeu: { label: "Respondeu", bg: "#FFF1D6", cor: "#8A5A00" },
   descadastrado: { label: "Saiu da lista", bg: "#FCEBEB", cor: "#B3261E" },
 };
@@ -98,6 +100,18 @@ function StatusBadge({ status }) {
       {info.label}
     </span>
   );
+}
+
+// Explica por que o lead ainda não foi contatado (ou o que falta acontecer).
+function situacaoDoLead(lead) {
+  if (lead.status === "ligar") return lead.motivoParado || "Só por ligação";
+  if (lead.status === "email_enviado") {
+    return lead.interagiuEmail ? "Abriu o email, na fila do WhatsApp" : "Aguardando abrir o email";
+  }
+  if (lead.status !== "novo") return "";
+  if (lead.ultimoErroEnvio) return `Falhou, vai tentar de novo: ${lead.ultimoErroEnvio}`;
+  if (lead.email && !lead.emailInvalido) return "Na fila do email";
+  return lead.emailInvalido ? "Email inválido, na fila do WhatsApp" : "Sem email, na fila do WhatsApp";
 }
 
 function formatarData(timestamp) {
@@ -222,6 +236,7 @@ function TabelaLeads({ leads, loading, error }) {
               <td style={styles.td}>{lead.nome || "—"}</td>
               <td style={styles.td}>
                 <StatusBadge status={lead.status} />
+                <div style={styles.situacao}>{situacaoDoLead(lead)}</div>
               </td>
               <td style={styles.td}>
                 <OrigemBadge lead={lead} />
@@ -302,8 +317,8 @@ export default function ProspeccaoModule() {
         <span style={styles.eyebrow}>LCS Hub · Prospecção</span>
         <h1 style={styles.h1}>Prospecção ativa</h1>
         <p style={styles.subhead}>
-          Busca leads em potencial, manda a apresentação por email e depois por
-          WhatsApp — só pra quem interagiu com o email. Limite de 5 envios por
+          Busca leads em potencial e manda a apresentação por email. Quem abre o
+          email ou não tem email recebe por WhatsApp. Limite de 5 envios por
           dia em cada canal, pra não parecer disparo em massa.
         </p>
       </header>
@@ -373,8 +388,8 @@ export default function ProspeccaoModule() {
       <section style={styles.card}>
         <h2 style={styles.h2}>3. Enviar WhatsApp</h2>
         <p style={styles.helperText}>
-          Só pra quem abriu ou clicou no email (marcado automaticamente pelo
-          webhook do Resend).
+          Pra quem abriu o email e pra quem não tem email. Quem não tem
+          WhatsApp fica como “Ligar” na lista abaixo.
         </p>
         <button
           onClick={rodarWhatsapp}
@@ -544,6 +559,7 @@ const styles = {
     letterSpacing: "0.03em",
     whiteSpace: "nowrap",
   },
+  situacao: { fontSize: 12, color: "#5A6B7A", marginTop: 4, maxWidth: 220, whiteSpace: "normal" },
   td: {
     padding: "10px 10px",
     borderBottom: "1px solid #EEF2F5",
