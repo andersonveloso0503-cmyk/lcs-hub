@@ -985,7 +985,11 @@ async function sendText(toPhone, text) {
       body: JSON.stringify({ number, text }),
     });
     const data = await res.json();
-    if (!res.ok) return { ok: false, error: data?.message || "Erro ao enviar mensagem" };
+    if (!res.ok) {
+      // A Evolution responde [{ exists: false }] quando o número não tem WhatsApp.
+      const semWhatsapp = [data?.response?.message].flat(2).some((m) => m?.exists === false);
+      return { ok: false, semWhatsapp, error: data?.message || (semWhatsapp ? "Número sem WhatsApp" : "Erro ao enviar mensagem") };
+    }
     return { ok: true, data };
   } catch (err) {
     console.error("Erro ao enviar texto via Evolution API:", err);
@@ -2050,10 +2054,8 @@ function checkProspeccaoSecret(req) {
 }
 
 // Segmentos padrão pra quando a busca roda sozinha (sem query/segmento no
-// corpo da requisição, ex: disparada por um cron diário). Alterna pelo dia
-// do mês — dia par busca empresas, dia ímpar busca condomínios — assim um
-// único cron rodando todo dia já cobre os dois segmentos sem repetir sempre
-// o mesmo.
+// corpo da requisição, ex: disparada por um cron diário). Alterna pelo dia,
+// assim um único cron rodando todo dia cobre todos os segmentos.
 // Cidades atendidas: Porto Alegre + Região Metropolitana.
 const CIDADES_PROSPECCAO = [
   "Porto Alegre",
@@ -2070,13 +2072,14 @@ const CIDADES_PROSPECCAO = [
   "Eldorado do Sul",
 ];
 
-// Ciclo de 3 dias: condomínios → administradoras de condomínio → empresas.
-// A cada ciclo completo passa pra próxima cidade da lista. Assim o cron
-// diário percorre toda a região sem repetir a mesma busca.
+// Ciclo de 3 dias, com foco em quem decide por vários condomínios:
+// administradoras → condomínios → síndicos profissionais. A cada ciclo completo
+// passa pra próxima cidade da lista. "Empresas" ficou só na busca manual: a
+// busca genérica trazia multinacionais e lojas sem relação com o serviço.
 const SEGMENTOS_PADRAO = [
-  { valor: "condominios", termo: "condomínios" },
   { valor: "administradoras", termo: "administradora de condomínios" },
-  { valor: "empresas", termo: "empresas" },
+  { valor: "condominios", termo: "condomínios" },
+  { valor: "administradoras", termo: "síndico profissional" },
 ];
 
 function diaDoAno() {
@@ -2128,8 +2131,12 @@ async function tentarEncontrarEmailNoSite(website) {
     const res = await fetch(website, { signal: controller.signal });
     clearTimeout(timeout);
     const html = await res.text();
-    const match = html.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
-    return match ? match[0] : null;
+    // Link "mailto:" é mais confiável que texto solto. Descarta nomes de imagem
+    // (logo@2x.png) e endereços técnicos que aparecem no código dos sites.
+    const EMAIL = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+    const links = [...html.matchAll(/mailto:([^"'?>\s]+)/gi)].map((m) => m[1]).join(" ");
+    const achados = [...(links.match(EMAIL) || []), ...(html.match(EMAIL) || [])];
+    return achados.find((e) => !/\.(png|jpe?g|gif|svg|webp|css|js)$|sentry|wixpress|example\.|exemplo\./i.test(e)) || null;
   } catch {
     return null; // site fora do ar, timeout, bloqueio, etc — segue sem email
   }
@@ -2137,12 +2144,15 @@ async function tentarEncontrarEmailNoSite(website) {
 
 async function rotinaBuscarLeads({ db, queryText, segmento, maxResults, origem }) {
   const lugares = await buscarLugaresGooglePlaces(queryText);
-  const limitados = lugares.slice(0, maxResults || 20);
+  // maxResults conta só leads NOVOS: antes, os primeiros resultados do Google
+  // já estavam salvos e a busca repetida voltava sem nada.
+  const maxNovos = maxResults || 20;
 
   let novos = 0;
   let jaExistiam = 0;
 
-  for (const lugar of limitados) {
+  for (const lugar of lugares) {
+    if (novos >= maxNovos) break;
     const placeId = lugar.place_id;
     if (!placeId) continue;
 
@@ -2173,7 +2183,7 @@ async function rotinaBuscarLeads({ db, queryText, segmento, maxResults, origem }
     novos++;
   }
 
-  return { encontrados: limitados.length, novos, jaExistiam };
+  return { encontrados: lugares.length, novos, jaExistiam };
 }
 
 // --- 2) Email de apresentação via Resend ------------------------------------
@@ -2431,11 +2441,67 @@ async function enviarEmailResend({ to, nomeLead, segmento, leadId }) {
       }),
     });
     const data = await res.json();
-    if (!res.ok) return { ok: false, error: data?.message || "Erro ao enviar email" };
+    if (!res.ok) {
+      const error = data?.message || "Erro ao enviar email";
+      return { ok: false, error, emailInvalido: res.status === 422 && /\bto\b\W*field/i.test(error) };
+    }
     return { ok: true, data };
   } catch (err) {
     return { ok: false, error: err.message };
   }
+}
+
+// --- Fila de envio -----------------------------------------------------------
+// Antes, a consulta pegava só os primeiros 15 leads "novo" (10 no WhatsApp) em
+// ordem fixa. Quem não tinha email ou telefone nunca saía da frente, e quando
+// esses enchiam a janela ninguém mais era enviado, sem erro nenhum. Agora a
+// fila inteira é lida e só entram os leads que dá pra contatar.
+const FILA_MAX_LEITURA = 1000;
+const MAX_FALHAS_SEGUIDAS = 2; // serviço fora do ar: para e tenta amanhã
+const PRIORIDADE_SEGMENTO = { administradoras: 0, condominios: 1 };
+
+async function lerLeadsPorStatus(db, status) {
+  const snap = await getDocs(
+    query(collection(db, "leads_prospeccao"), where("status", "==", status), limit(FILA_MAX_LEITURA))
+  );
+  return snap.docs
+    .map((d) => ({ id: d.id, lead: d.data() }))
+    .filter(({ lead }) => !lead.respondeuEm); // já respondeu: atendimento humano
+}
+
+// Quem falhou vai pro fim da fila; depois administradoras, condomínios e o
+// resto; empate, o mais antigo primeiro.
+function ordenarFila(itens) {
+  const chave = ({ lead }) => [
+    lead.tentativasEnvio || 0,
+    PRIORIDADE_SEGMENTO[lead.segmento] ?? 2,
+    lead.criadoEm?.toMillis?.() || 0,
+  ];
+  return itens.sort((a, b) => {
+    const [ka, kb] = [chave(a), chave(b)];
+    return ka[0] - kb[0] || ka[1] - kb[1] || ka[2] - kb[2];
+  });
+}
+
+const temEmail = (lead) => Boolean(lead.email) && !lead.emailInvalido;
+
+// DDD + 8 ou 9 dígitos. 0800, 4004 etc. não recebem WhatsApp.
+function telefonePodeTerWhatsapp(telefone) {
+  let d = String(telefone || "").replace(/\D/g, "").replace(/^0/, "");
+  if (d.length >= 12 && d.startsWith("55")) d = d.slice(2);
+  return /^[1-9]{2}\d{8,9}$/.test(d);
+}
+
+async function marcarParaLigar(db, id, motivo) {
+  await updateDoc(doc(db, "leads_prospeccao", id), { status: "ligar", motivoParado: motivo });
+}
+
+async function registrarFalhaEnvio(db, id, lead, erro) {
+  await updateDoc(doc(db, "leads_prospeccao", id), {
+    tentativasEnvio: (lead.tentativasEnvio || 0) + 1,
+    ultimoErroEnvio: String(erro || "Erro desconhecido").slice(0, 200),
+    ultimoErroEm: serverTimestamp(),
+  });
 }
 
 async function rotinaEnviarEmails({ db, origem }) {
@@ -2446,54 +2512,51 @@ async function rotinaEnviarEmails({ db, origem }) {
     return { enviados: 0, limiteDiarioAtingido: true, enviadosHoje, limite: PROSPECCAO_LIMITE_DIARIO };
   }
 
-  // Busca uma folga maior que as vagas disponíveis, porque parte dos leads
-  // não tem email cadastrado e vai ser pulada sem consumir vaga.
-  const q = query(
-    collection(db, "leads_prospeccao"),
-    where("status", "==", "novo"),
-    limit(vagasHoje * 3)
-  );
-  const snap = await getDocs(q);
+  const novos = await lerLeadsPorStatus(db, "novo");
+  const fila = ordenarFila(novos.filter(({ lead }) => temEmail(lead)));
 
   let enviados = enviadosHoje;
-  let semEmail = 0;
   let falhas = 0;
+  let falhasSeguidas = 0;
 
-  for (const leadDoc of snap.docs) {
+  for (const { id, lead } of fila) {
     if (enviados - enviadosHoje >= vagasHoje) break; // bateu o limite de hoje
+    if (falhasSeguidas >= MAX_FALHAS_SEGUIDAS) break;
 
-    const lead = leadDoc.data();
-    if (lead.respondeuEm) continue; // já respondeu: daqui pra frente é atendimento humano
-    if (!lead.email) {
-      semEmail++;
-      continue; // sem email: vai direto pro WhatsApp na próxima etapa
-    }
     const resultado = await enviarEmailResend({
       to: lead.email,
       nomeLead: lead.nome,
       segmento: lead.segmento,
-      leadId: leadDoc.id,
+      leadId: id,
     });
     if (resultado.ok) {
-      await updateDoc(doc(db, "leads_prospeccao", leadDoc.id), {
+      await updateDoc(doc(db, "leads_prospeccao", id), {
         status: "email_enviado",
         emailEnviadoEm: serverTimestamp(),
         origemEmail: origem || "desconhecida",
       });
       enviados++;
+      falhasSeguidas = 0;
       await setDoc(limiteRef, { enviados, atualizadoEm: serverTimestamp() }, { merge: true });
     } else {
       falhas++;
-      console.error(`Falha ao enviar email pro lead ${leadDoc.id}:`, resultado.error);
+      console.error(`Falha ao enviar email pro lead ${id}:`, resultado.error);
+      if (resultado.emailInvalido) {
+        // Endereço errado: o lead passa a valer como "sem email" e vai pro WhatsApp.
+        await updateDoc(doc(db, "leads_prospeccao", id), { emailInvalido: true });
+      } else {
+        falhasSeguidas++;
+        await registrarFalhaEnvio(db, id, lead, resultado.error);
+      }
     }
   }
 
   return {
-    avaliados: snap.size,
+    avaliados: novos.length,
     enviadosNestaChamada: enviados - enviadosHoje,
     enviadosHojeNoTotal: enviados,
     limite: PROSPECCAO_LIMITE_DIARIO,
-    semEmail,
+    semEmail: novos.length - fila.length,
     falhas,
   };
 }
@@ -2559,38 +2622,36 @@ async function rotinaEnviarWhatsapp({ db, origem }) {
   //  2) quem nunca teve email pra começo de conversa (não tem como
   //     "interagir" com algo que nunca recebeu) mas tem telefone — esses vão
   //     direto pro WhatsApp com a mesma mensagem padrão.
-  const qInteragiu = query(
-    collection(db, "leads_prospeccao"),
-    where("status", "==", "email_enviado"),
-    where("interagiuEmail", "==", true),
-    limit(vagasHoje * 2) // folga extra porque parte pode não ter telefone
-  );
-  const qSemEmail = query(
-    collection(db, "leads_prospeccao"),
-    where("status", "==", "novo"),
-    where("email", "==", null),
-    limit(vagasHoje * 2)
-  );
-  const [snapInteragiu, snapSemEmail] = await Promise.all([getDocs(qInteragiu), getDocs(qSemEmail)]);
+  const [comEmail, novos] = await Promise.all([
+    lerLeadsPorStatus(db, "email_enviado"),
+    lerLeadsPorStatus(db, "novo"),
+  ]);
   const candidatos = [
-    ...snapInteragiu.docs.map((leadDoc) => ({ id: leadDoc.id, lead: leadDoc.data() })),
-    ...snapSemEmail.docs.map((leadDoc) => ({ id: leadDoc.id, lead: leadDoc.data() })),
+    ...ordenarFila(comEmail.filter(({ lead }) => lead.interagiuEmail === true)),
+    ...ordenarFila(novos.filter(({ lead }) => !temEmail(lead))),
   ];
 
+  // Sem número que receba WhatsApp: sai da fila e aparece como "Ligar" na tela.
+  const semNumero = candidatos.filter(({ lead }) => !telefonePodeTerWhatsapp(lead.telefone));
+  await Promise.all(
+    semNumero.map(({ id, lead }) =>
+      marcarParaLigar(db, id, lead.telefone ? "Telefone não recebe WhatsApp" : "Sem telefone no Google")
+    )
+  );
+  const fila = candidatos.filter(({ lead }) => telefonePodeTerWhatsapp(lead.telefone));
+
   let enviados = enviadosHoje;
-  let semTelefone = 0;
+  let semWhatsapp = 0;
   let falhas = 0;
+  let falhasSeguidas = 0;
   let avaliados = 0;
 
-  for (const { id, lead } of candidatos) {
+  for (const { id, lead } of fila) {
     if (enviados - enviadosHoje >= vagasHoje) break; // bateu o limite de hoje
-    if (lead.respondeuEm) continue; // já respondeu: daqui pra frente é atendimento humano
+    if (falhasSeguidas >= MAX_FALHAS_SEGUIDAS) break;
+    if (avaliados >= PROSPECCAO_LIMITE_DIARIO * 3) break; // não estourar o tempo da função
     avaliados++;
 
-    if (!lead.telefone) {
-      semTelefone++;
-      continue;
-    }
     const resultado = await sendText(lead.telefone, montarMensagemWhatsappProspeccao(lead.nome));
     if (resultado.ok) {
       // Grava antes de mandar o PDF: se o lead responder na hora, a resposta
@@ -2609,13 +2670,19 @@ async function rotinaEnviarWhatsapp({ db, origem }) {
         );
       }
       enviados++;
+      falhasSeguidas = 0;
       await setDoc(limiteRef, { enviados, atualizadoEm: serverTimestamp() }, { merge: true });
       // Pausa entre envios pra reduzir o risco de o número ser sinalizado
       // por volume — não elimina o risco, só reduz.
       await new Promise((resolve) => setTimeout(resolve, 3000));
+    } else if (resultado.semWhatsapp) {
+      semWhatsapp++;
+      await marcarParaLigar(db, id, "Número não tem WhatsApp");
     } else {
       falhas++;
+      falhasSeguidas++;
       console.error(`Falha ao enviar WhatsApp pro lead ${id}:`, resultado.error);
+      await registrarFalhaEnvio(db, id, lead, resultado.error);
     }
   }
 
@@ -2624,7 +2691,8 @@ async function rotinaEnviarWhatsapp({ db, origem }) {
     enviadosNestaChamada: enviados - enviadosHoje,
     enviadosHojeNoTotal: enviados,
     limite: PROSPECCAO_LIMITE_DIARIO,
-    semTelefone,
+    semTelefone: semNumero.length,
+    semWhatsapp,
     falhas,
   };
 }
@@ -2871,19 +2939,20 @@ export default async function handler(req, res) {
   // Protegido por header "x-prospeccao-secret" (variável PROSPECCAO_SECRET).
   // Chamadas esperadas (ex: via cron-job.org, method POST):
   //   { action: "prospeccao_buscar" }   → SEM query/segmento, alterna
-  //     sozinho num ciclo de 3 dias (condomínios → administradoras →
-  //     empresas) e troca de cidade da Região Metropolitana a cada ciclo.
+  //     sozinho num ciclo de 3 dias (administradoras → condomínios →
+  //     síndicos profissionais) e troca de cidade da Região Metropolitana a cada ciclo.
   //     Ideal pra automação diária:
   //     um cron só, rodando todo dia, sem precisar escolher nada.
   //   { action: "prospeccao_buscar", query: "...", segmento: "...", maxResults: 20 }
   //     → uso manual (ex: o botão "Buscar leads" do app), força um segmento
   //     específico em vez do automático do dia.
   //   { action: "prospeccao_email" }    (envia no máx. PROSPECCAO_LIMITE_DIARIO por dia)
-  //   { action: "prospeccao_whatsapp" }  (só manda pra quem interagiu com o email)
+  //   { action: "prospeccao_whatsapp" }  (quem interagiu com o email + quem não tem email)
   // --------------------------------------------------------------------
   if (req.body?.action?.startsWith("prospeccao_")) {
     // Painel entra com a sessão do login; o cron continua com o segredo.
     if (!(await usuarioDoHub(req)) && !checkProspeccaoSecret(req)) {
+      console.warn(`[prospeccao] ${req.body.action} recusada: segredo ausente ou errado`);
       return res.status(401).json({ error: "x-prospeccao-secret inválido ou ausente" });
     }
     const db = getDb();
@@ -2903,14 +2972,17 @@ export default async function handler(req, res) {
           maxResults: maxResults || 5,
           origem,
         });
+        console.log("[prospeccao] busca:", queryText, JSON.stringify(resultado));
         return res.status(200).json({ ...resultado, segmentoUsado: segmento, buscaUsada: queryText });
       }
       if (req.body.action === "prospeccao_email") {
         const resultado = await rotinaEnviarEmails({ db, origem });
+        console.log(`[prospeccao] email (${origem}):`, JSON.stringify(resultado));
         return res.status(200).json(resultado);
       }
       if (req.body.action === "prospeccao_whatsapp") {
         const resultado = await rotinaEnviarWhatsapp({ db, origem });
+        console.log(`[prospeccao] whatsapp (${origem}):`, JSON.stringify(resultado));
         return res.status(200).json(resultado);
       }
       return res.status(400).json({ error: "Action de prospecção desconhecida" });
