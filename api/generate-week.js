@@ -73,7 +73,9 @@ Responda APENAS em formato JSON válido, sem markdown, sem texto antes ou depois
     const text = data?.content?.find((c) => c.type === "text")?.text;
 
     if (!text) {
-      return res.status(502).json({ error: "Resposta vazia da IA", raw: data });
+      const motivo = data?.error?.message || `resposta sem texto (HTTP ${response.status})`;
+      console.error("Claude recusou a legenda:", response.status, data?.error?.type || "", motivo);
+      return res.status(502).json({ error: `A IA recusou: ${motivo}`, raw: data });
     }
 
     // Remove possíveis blocos de markdown (```json ... ```) antes de parsear

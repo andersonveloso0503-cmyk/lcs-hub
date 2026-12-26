@@ -48,7 +48,9 @@ Retorne apenas a legenda final, sem explicações, sem aspas envolvendo o texto.
     const text = data?.content?.find((c) => c.type === "text")?.text;
 
     if (!text) {
-      return res.status(502).json({ error: "Resposta vazia da IA", raw: data });
+      const motivo = data?.error?.message || `resposta sem texto (HTTP ${response.status})`;
+      console.error("Claude recusou a legenda:", response.status, data?.error?.type || "", motivo);
+      return res.status(502).json({ error: `A IA recusou: ${motivo}`, raw: data });
     }
 
     return res.status(200).json({ caption: text.trim() });
