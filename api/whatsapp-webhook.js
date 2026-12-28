@@ -2176,6 +2176,7 @@ async function rotinaBuscarLeads({ db, queryText, segmento, maxResults, origem }
       website,
       email,
       segmento: segmento || "",
+      buscaUsada: queryText || "",
       status: "novo",
       origemBusca: origem || "desconhecida",
       criadoEm: serverTimestamp(),
@@ -2599,13 +2600,66 @@ async function handleResendWebhook(req, res, db) {
 // Só manda pra quem de fato ABRIU ou CLICOU no email (marcado via webhook do
 // Resend acima) — não manda mais só porque passou um tempo desde o envio.
 
-function montarMensagemWhatsappProspeccao(nomeLead) {
-  const nome = nomeLead ? ` da ${nomeLead}` : "";
+// O Google traz nomes como "Auxiliadora | Administradora de Condomínios em POA".
+// Fica só a primeira parte, sem os símbolos que o WhatsApp usa pra formatar.
+function nomeCurtoLead(nomeLead) {
+  const limpo = String(nomeLead || "").replace(/[*_~`]/g, "").replace(/\s+/g, " ").trim();
+  const partes = limpo.split(/\s*[|•:]\s*|\s+[-–—]\s+/).filter(Boolean);
+  const primeira = partes[0] || "";
+  const generica = /^(condom[ií]nio|edif[ií]cio|residencial|administradora( de condom[ií]nios)?|s[ií]ndic[oa]( profissional)?)$/i;
+  const nome = generica.test(primeira) && partes[1] ? partes[1] : primeira;
+  return nome.length >= 3 && nome.length <= 50 && !generica.test(nome) ? nome : "";
+}
+
+// Síndico profissional é salvo no segmento "administradoras" (mesmo email), mas
+// no WhatsApp recebe um texto próprio.
+function ehSindicoProfissional(lead) {
+  return /s[ií]ndic/i.test(`${lead?.buscaUsada || ""} ${lead?.nome || ""}`);
+}
+
+function montarMensagemWhatsappProspeccao(lead) {
+  const nome = nomeCurtoLead(lead?.nome);
+  const rodape = `_Se não for do seu interesse, é só me dizer que não envio mais._`;
+  const saudacao = `Olá, tudo bem? 👋\n`;
+
+  if (lead?.segmento === "condominios") {
+    return (
+      saudacao +
+      `Sou o Anderson, da *LCS Terceirização*. Há mais de 10 anos cuidamos de condomínios em Porto Alegre:\n\n` +
+      `🛡️ Portaria\n🧹 Limpeza\n🔧 Zeladoria\n\n` +
+      `Queria oferecer ao ${nome ? `*${nome}*` : "seu condomínio"} uma *visita e um orçamento sem custo*, ` +
+      `já com a escala nova, depois do fim da 6x1.\n\n` +
+      `Falo com você mesmo ou com o síndico? 😊\n\n` +
+      rodape
+    );
+  }
+  if (ehSindicoProfissional(lead)) {
+    return (
+      saudacao +
+      `Sou o Anderson, da *LCS Terceirização*, aqui de Porto Alegre.\n\n` +
+      `Ajudamos síndicos a ter menos dor de cabeça com equipe:\n\n` +
+      `🛡️ Portaria, limpeza e zeladoria\n🔄 Cobertura de faltas e férias\n📲 Um contato só para resolver tudo\n\n` +
+      `Algum dos seus condomínios está revendo contrato ou escala agora? 😊\n\n` +
+      rodape
+    );
+  }
+  if (lead?.segmento === "administradoras") {
+    return (
+      saudacao +
+      `Sou o Anderson, da *LCS Terceirização*, aqui de Porto Alegre.\n\n` +
+      `⏰ Com o *fim da escala 6x1*, muitos condomínios estão revendo portaria e limpeza. Com a LCS, vocês têm:\n\n` +
+      `✅ Contratos já adequados à nova escala\n✅ Cobertura de faltas e férias\n` +
+      `✅ Portaria, limpeza e zeladoria com um só contato\n\n` +
+      `Quem cuida dos orçamentos de terceirizados aí${nome ? ` na *${nome}*` : ""}? 😊\n\n` +
+      rodape
+    );
+  }
   return (
-    `Olá! Somos da LCS Terceirização, de Porto Alegre 👋\n\n` +
-    `Trabalhamos com limpeza, portaria e zeladoria pra condomínios e empresas, e gostaríamos ` +
-    `de apresentar nossos serviços pro time${nome}.\n\n` +
-    `Faz sentido conversarmos rapidinho?`
+    `Olá! Somos da *LCS Terceirização*, de Porto Alegre 👋\n\n` +
+    `Trabalhamos com *limpeza, portaria e zeladoria* pra condomínios e empresas, e gostaríamos ` +
+    `de apresentar nossos serviços${nome ? ` pro time da *${nome}*` : ""}.\n\n` +
+    `Faz sentido conversarmos rapidinho? 😊\n\n` +
+    rodape
   );
 }
 
@@ -2652,23 +2706,14 @@ async function rotinaEnviarWhatsapp({ db, origem }) {
     if (avaliados >= PROSPECCAO_LIMITE_DIARIO * 3) break; // não estourar o tempo da função
     avaliados++;
 
-    const resultado = await sendText(lead.telefone, montarMensagemWhatsappProspeccao(lead.nome));
+    const resultado = await sendText(lead.telefone, montarMensagemWhatsappProspeccao(lead));
     if (resultado.ok) {
-      // Grava antes de mandar o PDF: se o lead responder na hora, a resposta
-      // já encontra o lead marcado como abordado.
+      // O PDF não vai na primeira mensagem: o Anderson manda quando o lead responder.
       await updateDoc(doc(db, "leads_prospeccao", id), {
         status: "whatsapp_enviado",
         whatsappEnviadoEm: serverTimestamp(),
         origemWhatsapp: origem || "desconhecida",
       });
-      if (EMPRESA_PRESENTATION_URL) {
-        await sendDocumentFromUrl(
-          lead.telefone,
-          EMPRESA_PRESENTATION_URL,
-          "apresentacao-lcs-terceirizacao.pdf",
-          "Nossa apresentação institucional"
-        );
-      }
       enviados++;
       falhasSeguidas = 0;
       await setDoc(limiteRef, { enviados, atualizadoEm: serverTimestamp() }, { merge: true });
