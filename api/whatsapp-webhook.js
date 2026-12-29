@@ -1280,6 +1280,37 @@ async function stopAutoFollowUpParaContato(db, phone) {
 }
 
 /**
+ * Trava a cobrança automática de contatos antigos que já foram atendidos por
+ * uma pessoa ou que já receberam cobrança (o contador só existe nesses casos).
+ * Não mexe em lastContactAt: o lembrete na tela do CRM continua certo.
+ */
+async function travarFollowUpDeQuemJaFoiAtendido(db) {
+  const snap = await getDocs(
+    query(collection(db, "contacts"), where("status", "in", ["lead", "proposta", "contrato"]))
+  );
+  let travados = 0;
+  for (const d of snap.docs) {
+    const contato = d.data();
+    if (contato.autoFollowUpCount >= 999) continue;
+    let atendido = contato.autoFollowUpCount != null;
+    if (!atendido && contato.whatsapp) {
+      const estado = await getDoc(doc(db, "bot_state", String(contato.whatsapp)));
+      atendido =
+        estado.exists() &&
+        ["atendimento_humano", "conversa_iniciada_pela_lcs"].includes(estado.data().pausedReason);
+    }
+    if (!atendido) continue;
+    await updateDoc(doc(db, "contacts", d.id), {
+      autoFollowUpCount: 999,
+      autoFollowUpParadoEm: serverTimestamp(),
+    });
+    travados++;
+  }
+  console.log(`[followup] contatos já atendidos travados: ${travados}`);
+  return travados;
+}
+
+/**
  * Roda para toda mensagem de texto recebida do cliente. Se ele tiver um
  * orçamento com proposta já enviada e ainda em aberto, marca que ele
  * respondeu (pra o cron parar de mandar check-in) e, se o check-in já
@@ -1935,6 +1966,7 @@ async function handlePossibleHumanIntervention({ db, phone, messageId, messageTi
   // conversa com esse número pela primeira vez. Criamos já como pausado —
   // o bot não vai entrar nesse atendimento a não ser que alguém mande "menu".
   if (!stateSnap.exists()) {
+    await stopAutoFollowUpParaContato(db, phone);
     await setDoc(stateRef, {
       menu: "main",
       step: 0,
@@ -1956,20 +1988,11 @@ async function handlePossibleHumanIntervention({ db, phone, messageId, messageTi
   const isBotEcho = (messageId && sentIds.includes(messageId)) || withinEchoWindow;
   if (isBotEcho) return;
 
-  // Mensagem humana de verdade — reseta o relógio do follow-up automático
-  // desse contato (acabou de ser atendido, não está mais atrasado) e zera
-  // o contador de tentativas automáticas, já que agora é um humano cuidando.
-  try {
-    const contact = await findContactByPhone(db, phone);
-    if (contact) {
-      await updateDoc(doc(db, "contacts", contact.id), {
-        lastContactAt: serverTimestamp(),
-        autoFollowUpCount: 0,
-      });
-    }
-  } catch (followUpResetErr) {
-    console.error("Erro ao resetar follow-up após intervenção humana:", followUpResetErr);
-  }
+  // Mensagem humana de verdade: esse contato já está sendo atendido, então a
+  // cobrança automática ("Passando para saber se ainda tem interesse...") para
+  // de vez. Antes o contador voltava a zero aqui e a cobrança recomeçava dias
+  // depois, mesmo com a conversa já encaminhada.
+  await stopAutoFollowUpParaContato(db, phone);
 
   if (!state.paused) {
     await setDoc(stateRef, {
@@ -2663,6 +2686,19 @@ function montarMensagemWhatsappProspeccao(lead) {
   );
 }
 
+// Número que já está no CRM ou que já trocou mensagem com a LCS não recebe
+// apresentação de prospecção.
+async function jaConversouComNumero(db, telefone) {
+  const numeros = variantesTelefone(telefone).filter((v) => /^\d+$/.test(v));
+  if (numeros.length === 0) return false;
+  const contatos = await getDocs(query(collection(db, "contacts"), where("whatsapp", "in", numeros), limit(1)));
+  if (!contatos.empty) return true;
+  for (const numero of numeros) {
+    if ((await getDoc(doc(db, "bot_state", numero))).exists()) return true;
+  }
+  return false;
+}
+
 async function rotinaEnviarWhatsapp({ db, origem }) {
   const { ref: limiteRef, enviadosHoje } = await contadorDiario(db, "whatsapp");
   const vagasHoje = Math.max(0, PROSPECCAO_LIMITE_DIARIO - enviadosHoje);
@@ -2699,12 +2735,19 @@ async function rotinaEnviarWhatsapp({ db, origem }) {
   let falhas = 0;
   let falhasSeguidas = 0;
   let avaliados = 0;
+  let jaConversou = 0;
 
   for (const { id, lead } of fila) {
     if (enviados - enviadosHoje >= vagasHoje) break; // bateu o limite de hoje
     if (falhasSeguidas >= MAX_FALHAS_SEGUIDAS) break;
     if (avaliados >= PROSPECCAO_LIMITE_DIARIO * 3) break; // não estourar o tempo da função
     avaliados++;
+
+    if (await jaConversouComNumero(db, lead.telefone)) {
+      jaConversou++;
+      await marcarParaLigar(db, id, "Você já conversou com este número");
+      continue;
+    }
 
     const resultado = await sendText(lead.telefone, montarMensagemWhatsappProspeccao(lead));
     if (resultado.ok) {
@@ -2738,6 +2781,7 @@ async function rotinaEnviarWhatsapp({ db, origem }) {
     limite: PROSPECCAO_LIMITE_DIARIO,
     semTelefone: semNumero.length,
     semWhatsapp,
+    jaConversou,
     falhas,
   };
 }
@@ -3002,6 +3046,14 @@ export default async function handler(req, res) {
     }
     const db = getDb();
     const origem = req.body.origem === "cron" ? "cron" : "manual"; // qualquer coisa fora "cron" vira "manual"
+    if (origem === "cron" && req.body.action !== "prospeccao_email") {
+      // Roda junto com os crons das 8h e das 18h. Se falhar, a prospecção segue.
+      try {
+        await travarFollowUpDeQuemJaFoiAtendido(db);
+      } catch (err) {
+        console.error("[followup] erro ao travar contatos já atendidos:", err);
+      }
+    }
     try {
       if (req.body.action === "prospeccao_buscar") {
         let { query: queryText, segmento, maxResults } = req.body;
