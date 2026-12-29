@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Uso: python3 gera.py artigos/NOME  (lê NOME.json e NOME.html; grava página, capa e lista.json)"""
+"""Uso: python3 gera.py artigos/NOME   (lê NOME.json e NOME.html; grava página, capa, lista.json, blog.html e indice.json)
+     python3 gera.py tudo           (refaz todos os artigos, por exemplo depois de mudar um modelo)"""
 import hashlib, html, json, re, sys, urllib.parse
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
@@ -43,8 +44,38 @@ def capa(titulo, categoria, destino):
     im.save(destino, quality=86, optimize=True)
 
 
-def main():
-    base = Path(sys.argv[1])
+def data_br(iso):
+    ano, mes, dia = map(int, iso.split("-"))
+    return f"{dia} de {MESES[mes-1]} de {ano}"
+
+
+def sha(nome):
+    return hashlib.sha256((R / "publicar" / nome).read_bytes()).hexdigest()
+
+
+def blog():
+    itens = json.loads((R / "antigos.json").read_text())
+    capas = [x["arquivo"].replace(".html", ".jpg") for x in itens]
+    for x, c in zip(itens, capas):
+        if not (R / "publicar" / c).exists(): capa(x["titulo_capa"], x["categoria"], R / "publicar" / c)
+    itens += [json.loads(p.read_text()) for p in sorted((R / "artigos").glob("*.json"))]
+    itens.sort(key=lambda x: x["data"], reverse=True)
+    e = html.escape
+    img = lambda x: x["arquivo"].replace(".html", ".jpg")
+    cartoes = "\n".join(
+        f'<a href="/{x["arquivo"]}"><img src="/{img(x)}" width="1200" height="630" alt=""{"" if n < 3 else " loading=lazy"}>'
+        f'<div><p class="d">{e(x["categoria"])} · {data_br(x["data"])}</p><h2>{e(x["h1"])}</h2><p>{e(x["resumo"])}</p></div></a>' for n, x in enumerate(itens))
+    ld = {"@context": "https://schema.org", "@type": "Blog", "name": "Blog da LCS Terceirização", "url": SITE + "blog.html", "inLanguage": "pt-BR",
+          "blogPost": [{"@type": "BlogPosting", "headline": x["h1"], "url": SITE + x["arquivo"], "datePublished": x["data"], "image": SITE + img(x)} for x in itens]}
+    v = {"CARTOES": cartoes, "CAPA": img(itens[0]), "JSONLD": json.dumps(ld, ensure_ascii=False).replace("</", "<\\/")}
+    s = re.sub(r"\[\[([A-Z]+)\]\]", lambda m: v[m[1]], (R / "modelo-blog.html").read_text())
+    (R / "publicar/blog.html").write_text(s)
+    arquivos = {n: sha(n) for n in capas + ["blog.html"]}
+    (R / "indice.json").write_text(json.dumps({"data": itens[0]["data"], "arquivos": arquivos}, indent=1) + "\n")
+    print("OK blog.html |", len(itens), "artigos")
+
+
+def artigo(base):
     a = json.loads(base.with_suffix(".json").read_text())
     corpo = base.with_suffix(".html").read_text().strip()
     arq = a["arquivo"]
@@ -59,7 +90,6 @@ def main():
     if a["categoria"] not in CORES: erros.append(f"categoria deve ser uma de {list(CORES)}")
     if erros: sys.exit("ERROS:\n- " + "\n- ".join(erros))
 
-    ano, mes, dia = map(int, a["data"].split("-"))
     img = arq.replace(".html", ".jpg")
     capa(a["titulo_capa"], a["categoria"], R / "publicar" / img)
     org = {"@type": "Organization", "name": "LCS Terceirização", "url": SITE}
@@ -69,14 +99,13 @@ def main():
         {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": q, "acceptedAnswer": {"@type": "Answer", "text": r}} for q, r in a["faq"]]}]}
     e = html.escape
     v = {k.upper(): e(a[k]) for k in ("titulo_seo", "descricao", "h1", "trilha", "resumo", "cta_titulo", "cta_texto")}
-    v |= {"ARQUIVO": arq, "CAPA": img, "DATA": f"{dia} de {MESES[mes-1]} de {ano}", "CTA_MSG": urllib.parse.quote(a["cta_msg"]),
+    v |= {"ARQUIVO": arq, "CAPA": img, "DATA": data_br(a["data"]), "CTA_MSG": urllib.parse.quote(a["cta_msg"]),
           "CORPO": corpo, "FAQ": "\n".join(f"<h3>{e(q)}</h3><p>{e(r)}</p>" for q, r in a["faq"]),
           "JSONLD": json.dumps(ld, ensure_ascii=False).replace("</", "<\\/")}
     s = re.sub(r"\[\[([A-Z0-9_]+)\]\]", lambda m: v[m[1]], (R / "modelo.html").read_text())
     if "[[" in s: sys.exit("sobrou campo [[ ]] sem preencher")
     (R / "publicar" / arq).write_text(s)
 
-    sha = lambda n: hashlib.sha256((R / "publicar" / n).read_bytes()).hexdigest()
     lf = R / "lista.json"
     lista = json.loads(lf.read_text()) if lf.exists() else []
     lista = [x for x in lista if x["pagina"] != arq]
@@ -85,4 +114,9 @@ def main():
     print("OK", arq, "| palavras:", len(re.sub("<[^>]+>", " ", corpo).split()))
 
 
-main()
+if len(sys.argv) != 2: sys.exit(__doc__)
+if sys.argv[1] == "tudo":
+    for p in sorted((R / "artigos").glob("*.json")): artigo(p.with_suffix(""))
+else:
+    artigo(Path(sys.argv[1]))
+blog()

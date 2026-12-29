@@ -39,28 +39,48 @@ touch("$priv/ultima");
 $lista = json_decode(baixa($fonte . 'lista.json?t=' . time()) ?? '', true);
 if (!is_array($lista)) fim('ERRO: não consegui ler a lista de artigos no GitHub.', 502);
 
+$indice = json_decode(baixa($fonte . 'indice.json?t=' . time()) ?? '', true);
+
 $log = [];
 $noSitemap = [];
-foreach ($lista as $a) {
-    $p = $a['pagina'] ?? ''; $c = $a['capa'] ?? ''; $data = $a['data'] ?? '';
-    if (!is_string($p) || !is_string($c) || !is_string($data) || !preg_match('/^blog-[a-z0-9-]+\.html$/D', $p)
-        || $c !== substr($p, 0, -5) . '.jpg' || !preg_match('/^\d{4}-\d\d-\d\d$/D', $data)) { $log[] = 'IGNORADO: item inválido na lista.'; continue; }
-    $pronto = true;
-    foreach ([$c => $a['sha_capa'] ?? '', $p => $a['sha_pagina'] ?? ''] as $nome => $sha) {
+
+// Publica um grupo de arquivos, em ordem. Devolve true se todos estão certos no site.
+function publica(array $arquivos): bool {
+    global $estado, $raiz, $fonte, $arqEstado, $log;
+    foreach ($arquivos as $nome => $sha) {
         if (($estado[$nome] ?? '') === $sha && is_file("$raiz/$nome")) continue;
         if (is_file("$raiz/$nome") && !isset($estado[$nome])) {
-            if (hash_file('sha256', "$raiz/$nome") !== $sha) { $log[] = "PULADO: $nome já existe no site e não foi criado por mim."; $pronto = false; break; }
+            if (hash_file('sha256', "$raiz/$nome") !== $sha) { $log[] = "PULADO: $nome já existe no site e não foi criado por mim."; return false; }
         } else {
-            $d = baixa($fonte . 'publicar/' . $nome . '?t=' . substr((string)$sha, 0, 12));
-            if ($d === null || !hash_equals((string)$sha, hash('sha256', $d))) { $log[] = "ESPERANDO: $nome ainda não chegou inteiro, tento na próxima."; $pronto = false; break; }
-            if (!grava("$raiz/$nome", $d)) { $log[] = "ERRO: não consegui gravar $nome."; $pronto = false; break; }
+            $d = baixa($fonte . 'publicar/' . $nome . '?t=' . substr($sha, 0, 12));
+            if ($d === null || !hash_equals($sha, hash('sha256', $d))) { $log[] = "ESPERANDO: $nome ainda não chegou inteiro, tento na próxima."; return false; }
+            if (!grava("$raiz/$nome", $d)) { $log[] = "ERRO: não consegui gravar $nome."; return false; }
             $log[] = "PUBLICADO: " . SITE . $nome;
         }
         $estado[$nome] = $sha;
         grava($arqEstado, json_encode($estado, JSON_PRETTY_PRINT));
     }
-    if ($pronto) $noSitemap[SITE . $p] = $data;
+    return true;
 }
+$ehSha  = fn($x) => is_string($x) && preg_match('/^[0-9a-f]{64}$/D', $x);
+$ehData = fn($x) => is_string($x) && preg_match('/^\d{4}-\d\d-\d\d$/D', $x);
+
+$todos = true;
+foreach ($lista as $a) {
+    $p = $a['pagina'] ?? ''; $c = $a['capa'] ?? '';
+    if (!is_string($p) || !preg_match('/^blog-[a-z0-9-]+\.html$/D', $p) || $c !== substr($p, 0, -5) . '.jpg'
+        || !$ehData($a['data'] ?? '') || !$ehSha($a['sha_capa'] ?? '') || !$ehSha($a['sha_pagina'] ?? '')) { $log[] = 'IGNORADO: item inválido na lista.'; $todos = false; continue; }
+    if (publica([$c => $a['sha_capa'], $p => $a['sha_pagina']])) $noSitemap[SITE . $p] = $a['data'];
+    else $todos = false;
+}
+
+// Página Blog: só depois que todos os artigos listados nela já estão no site.
+$arqs = is_array($indice) ? ($indice['arquivos'] ?? null) : null;
+$valido = is_array($arqs) && $ehData($indice['data'] ?? '') && array_key_last($arqs) === 'blog.html';
+foreach ($valido ? $arqs : [] as $n => $h)
+    if (!$ehSha($h) || !preg_match('/^(blog|blog-[a-z0-9-]+)\.(html|jpg)$/D', (string)$n) || (str_ends_with($n, '.html') && $n !== 'blog.html')) $valido = false;
+if (!$valido) $log[] = 'AVISO: não consegui ler o índice do blog, tento na próxima.';
+elseif ($todos && publica($arqs)) $noSitemap[SITE . 'blog.html'] = $indice['data'];
 
 $sm = "$raiz/sitemap.xml";
 $xml = is_file($sm) ? (string)file_get_contents($sm) : '';
