@@ -1994,9 +1994,13 @@ async function handlePossibleHumanIntervention({ db, phone, messageId, messageTi
   // depois, mesmo com a conversa já encaminhada.
   await stopAutoFollowUpParaContato(db, phone);
 
+  // Com alguém atendendo, a resposta automática da prospecção não entra mais.
+  await setDoc(stateRef, { humanoAtendeu: true }, { merge: true });
+
   if (!state.paused) {
     await setDoc(stateRef, {
       ...state,
+      humanoAtendeu: true,
       paused: true,
       pausedReason: "atendimento_humano",
       updatedAt: serverTimestamp(),
@@ -2427,6 +2431,52 @@ function montarEmailApresentacao(nomeLead, segmento, leadId) {
 // guardado em prospeccao_limites/{canal}_{AAAA-MM-DD}. Persistido no
 // Firestore pra valer mesmo se a action for chamada mais de uma vez no
 // mesmo dia (ex: um teste manual + o cron do mesmo dia).
+
+// Pausa de fim de ano: os envios automáticos voltam nesta data (inclusive).
+const PROSPECCAO_VOLTA_EM = "2027-01-04";
+
+// Horário de Porto Alegre (UTC-3, sem horário de verão).
+function agoraEmPortoAlegre() {
+  const d = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  return { data: d.toISOString().slice(0, 10), hora: d.getUTCHours(), diaSemana: d.getUTCDay() };
+}
+
+// Motivo pra o envio automático não sair agora, ou null se pode sair.
+// Os botões da tela de Prospecção não passam por aqui.
+function motivoParaNaoEnviarAgora(canal) {
+  const { data, hora, diaSemana } = agoraEmPortoAlegre();
+  if (data < PROSPECCAO_VOLTA_EM) return `pausado até ${PROSPECCAO_VOLTA_EM}`;
+  if (canal === "whatsapp" && (diaSemana === 0 || diaSemana === 6)) return "fim de semana";
+  if (canal === "whatsapp" && (hora < 8 || hora >= 12)) return "fora do horário da manhã";
+  return null;
+}
+
+// Cron da Vercel (vercel.json), dias úteis às 9h30. A chamada não traz segredo:
+// quem abrir o endereço só consegue antecipar o envio do próprio dia, porque
+// cada data roda uma vez só e dentro do horário permitido.
+async function handleCronWhatsappProspeccao(res, db) {
+  const motivo = motivoParaNaoEnviarAgora("whatsapp");
+  if (motivo) {
+    console.log(`[prospeccao] whatsapp (cron da manhã): não enviado, ${motivo}`);
+    return res.status(200).json({ ok: true, enviados: 0, motivo });
+  }
+  const { data } = agoraEmPortoAlegre();
+  const travaRef = doc(db, "prospeccao_limites", `cron_whatsapp_${data}`);
+  const livre = await runTransaction(db, async (tx) => {
+    if ((await tx.get(travaRef)).exists()) return false;
+    tx.set(travaRef, { iniciadoEm: serverTimestamp() });
+    return true;
+  });
+  if (!livre) return res.status(200).json({ ok: true, enviados: 0, motivo: "já rodou hoje" });
+  try {
+    const resultado = await rotinaEnviarWhatsapp({ db, origem: "cron" });
+    console.log("[prospeccao] whatsapp (cron da manhã):", JSON.stringify(resultado));
+    return res.status(200).json({ ok: true });
+  } catch (err) {
+    console.error("[prospeccao] erro no cron da manhã:", err);
+    return res.status(500).json({ error: "Erro na prospecção." });
+  }
+}
 
 function dataDeHojeStr() {
   return new Date().toISOString().slice(0, 10); // AAAA-MM-DD
@@ -2892,17 +2942,44 @@ async function registrarRespostaProspeccao({ db, phone, pushName, texto, contact
       dados.atendidoEm = null;
     }
     tx.set(leadRef, dados, { merge: true });
-    return { primeira, avisar, talvezAutomatica, nome: lead.nome || pushName || "Lead" };
+    return { primeira, avisar, talvezAutomatica, enviouWhatsapp: enviadoMs > 0, nome: lead.nome || pushName || "Lead" };
   });
 
   if (r.primeira) {
+    const estadoRef = doc(db, "bot_state", phone);
+    const antes = await getDoc(estadoRef);
+    // Conversa que alguém da LCS abriu na mão (não foi a mensagem da prospecção).
+    const abertaPorHumano =
+      antes.exists() && antes.data().pausedReason === "conversa_iniciada_pela_lcs" && !r.enviouWhatsapp;
     await setDoc(
-      doc(db, "bot_state", phone),
-      { menu: "main", step: 0, data: {}, paused: true, pausedReason: "respondeu_prospeccao", updatedAt: serverTimestamp() },
+      estadoRef,
+      {
+        menu: "main",
+        step: 0,
+        data: {},
+        paused: true,
+        pausedReason: "respondeu_prospeccao",
+        ...(abertaPorHumano ? { humanoAtendeu: true } : {}),
+        updatedAt: serverTimestamp(),
+      },
       { merge: true }
     );
   }
-  if (!r.avisar) return;
+  if (r.avisar) await avisarRespostaProspeccao({ r, phone, pushName, texto });
+  if (!r.talvezAutomatica) {
+    await responderLeadAutomaticamente({ db, leadRef, phone, texto, nomeLead: r.nome });
+  }
+}
+
+async function enviarAvisoProspeccao(aviso) {
+  for (const numero of PROSPECCAO_AVISO_WHATSAPP.split(",").map((n) => n.trim()).filter(Boolean)) {
+    const envio = await sendText(numero, aviso);
+    if (!envio.ok) console.error("Falha ao avisar resposta da prospecção:", envio.error);
+  }
+  if (!PROSPECCAO_AVISO_WHATSAPP) console.error("Resposta da prospecção sem número de aviso configurado.");
+}
+
+async function avisarRespostaProspeccao({ r, phone, pushName, texto }) {
 
   const aviso =
     `🎯 *Resposta da prospecção!*\n\n` +
@@ -2912,11 +2989,119 @@ async function registrarRespostaProspeccao({ db, phone, pushName, texto, contact
     `💬 "${String(texto || "").slice(0, 500)}"\n\n` +
     (r.talvezAutomatica ? `⚠️ Chegou logo após o envio, pode ser mensagem automática deles.\n\n` : "") +
     `O menu automático está pausado. Responda pelo WhatsApp da LCS.`;
-  for (const numero of PROSPECCAO_AVISO_WHATSAPP.split(",").map((n) => n.trim()).filter(Boolean)) {
-    const envio = await sendText(numero, aviso);
-    if (!envio.ok) console.error("Falha ao avisar resposta da prospecção:", envio.error);
+  await enviarAvisoProspeccao(aviso);
+}
+
+// --- 5) Resposta automática ao lead -----------------------------------------
+// Só dois casos: a pessoa pede a apresentação por email, ou mostra interesse.
+// Qualquer outra coisa (não, dúvida, saudação, robô deles) fica pro Anderson.
+const EMAIL_NO_TEXTO = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i;
+
+function classificarRespostaLead(textoOriginal) {
+  const texto = normalize(String(textoOriginal || "").replace(/\(.*?\)/g, " ")).replace(/\s+/g, " ").trim();
+  if (!texto) return null;
+
+  const pareceRobo =
+    /(mensagem automatica|horario de (atendimento|funcionamento)|(agradece(mos)?|obrigad[oa]) (pel)?[oa]?s? ?(seu |o seu |sua )?(contato|mensagem)|bem[- ]vind|retornaremos|responderemos|em breve (um|uma|nos|te|entrar)|digite |escolha uma (opcao|das)|selecione|assistente virtual|como podemos (te |lhe )?ajudar)/;
+  if (pareceRobo.test(texto)) return null;
+
+  const recusa =
+    /(sem interesse|nao (tenho|temos|ha|tem) (mais )?interesse|nao (me |nos )?(quero|queremos|interessa|precis\w+|envi\w+|mand\w+)|nao precisa|par[ae] de|remov\w+|descadastr\w+|sair da lista|ja (temos|tenho|possui\w*) (uma |outra )?(empresa|equipe|contrato|fornecedor|terceirizad)|numero errado|engano)/;
+  if (recusa.test(texto)) return null;
+
+  const pedeEmail =
+    EMAIL_NO_TEXTO.test(texto) ||
+    /(mand|envi|encaminh|pass)\w*.{0,40}\be-?mail/.test(texto) ||
+    /\b(por|via|no|pelo|ao|para o|pro) (meu |nosso )?e-?mail/.test(texto);
+  if (pedeEmail) return "email";
+
+  if (/\bnao\b/.test(texto)) return null;
+
+  const positiva =
+    /^(sim|claro|com certeza|pode ser|pode sim|pode|ok pode|quero|tenho sim|temos sim|vamos sim|otimo|perfeito|isso mesmo|comigo( mesmo)?|e comigo( mesmo)?|sou eu( mesmo)?)\b(?!.*\?)/.test(texto) ||
+    /\b(tenho|temos|ha|tem|com) (muito |bastante |sim )?interesse|interessad[oa]|\bme interess|\bnos interess/.test(texto) ||
+    /\b(quero|queremos|gostaria|gostariamos|gostari\w+|preciso|precisamos|pode|podem|podemos|faz|fazer|manda|mande|envia|envie)\b.{0,40}(orcamento|proposta|visita|conversar|conhecer|saber mais|apresenta|informac|valores|reuniao)/.test(texto) ||
+    /\b(estou|estamos) (sim )?(revendo|precisando|procurando|buscando|trocando)/.test(texto) ||
+    /\bpode (me |nos )?(mandar|enviar|ligar|chamar|passar|vir)\b/.test(texto);
+  return positiva ? "positiva" : null;
+}
+
+async function responderLeadAutomaticamente({ db, leadRef, phone, texto, nomeLead }) {
+  const tipo = classificarRespostaLead(texto);
+  if (!tipo) return;
+
+  const estadoRef = doc(db, "bot_state", phone);
+  const estado = await getDoc(estadoRef);
+  if (estado.exists() && estado.data().humanoAtendeu) return;
+
+  const emailDigitado = String(texto).match(EMAIL_NO_TEXTO)?.[0]?.toLowerCase() || null;
+
+  // Transação: duas mensagens seguidas do lead geram uma resposta só.
+  const plano = await runTransaction(db, async (tx) => {
+    const lead = (await tx.get(leadRef)).data() || {};
+    if (lead.status === "descadastrado") return null;
+    if (tipo === "positiva") {
+      if (lead.respostaAutoPositivaEm) return null;
+      tx.set(leadRef, { respostaAutoPositivaEm: serverTimestamp() }, { merge: true });
+      return { tipo };
+    }
+    const para = emailDigitado || (lead.emailInvalido ? null : lead.email) || null;
+    if (!para) {
+      if (lead.respostaAutoPediuEmailEm) return null;
+      tx.set(leadRef, { respostaAutoPediuEmailEm: serverTimestamp() }, { merge: true });
+      return { tipo: "pedir_email" };
+    }
+    const jaEnviados = lead.respostaAutoEmails || [];
+    if (jaEnviados.includes(para) || jaEnviados.length >= 2) return null;
+    tx.set(leadRef, { respostaAutoEmails: [...jaEnviados, para] }, { merge: true });
+    return { tipo: "email", para, lead };
+  });
+  if (!plano) return;
+
+  let mensagem;
+  let resumo;
+  if (plano.tipo === "positiva") {
+    mensagem =
+      `Que ótimo! 😊\n` +
+      `Já estou passando seu contato para os nossos especialistas, e logo falamos com você por aqui.\n\n` +
+      `Obrigado pelo interesse na *LCS Terceirização*! 🤝`;
+    resumo = `demonstrou interesse. Já avisei que os especialistas vão falar com ele. *Entre em contato!*`;
+  } else if (plano.tipo === "pedir_email") {
+    mensagem =
+      `Perfeito! 😊\n` +
+      `Vamos enviar um e-mail de apresentação da *LCS Terceirização*. Qual é o melhor endereço de e-mail para receber?\n\n` +
+      `Ficamos à disposição! 🤝`;
+    resumo = `pediu a apresentação por e-mail. Perguntei o endereço; quando ele responder, envio sozinho.`;
+  } else {
+    const envio = await enviarEmailResend({
+      to: plano.para,
+      nomeLead: plano.lead.nome,
+      segmento: plano.lead.segmento,
+      leadId: leadRef.id,
+    });
+    if (envio.ok) {
+      await setDoc(leadRef, { email: plano.para, emailEnviadoEm: serverTimestamp() }, { merge: true });
+    } else {
+      console.error("Falha ao enviar email pedido pelo lead:", envio.error);
+    }
+    mensagem =
+      `Perfeito! 😊\n` +
+      `Estaremos enviando um e-mail de apresentação da *LCS Terceirização* para ${plano.para}.\n\n` +
+      `Qualquer dúvida, ficamos à disposição! 🤝`;
+    resumo = envio.ok
+      ? `pediu a apresentação por e-mail. Já enviei para ${plano.para}.`
+      : `pediu a apresentação por e-mail, mas o envio para ${plano.para} falhou. *Mande você, por favor.*`;
   }
-  if (!PROSPECCAO_AVISO_WHATSAPP) console.error("Resposta da prospecção sem número de aviso configurado.");
+
+  // Marca antes de enviar pra o eco dessa mensagem não parecer atendimento humano.
+  await setDoc(estadoRef, { lastBotSentAt: Date.now() }, { merge: true });
+  const resposta = await sendText(phone, mensagem);
+  if (!resposta.ok) console.error("Falha na resposta automática ao lead:", resposta.error);
+  console.log(`[prospeccao] resposta automática (${plano.tipo}): ${resposta.ok ? "enviada" : "falhou"}`);
+  await enviarAvisoProspeccao(
+    `🤖 *Resposta automática*\n\n*${nomeLead}* (${formatarTelefoneExibicao(phone)}) ${resumo}` +
+      (resposta.ok ? "" : `\n\n⚠️ A resposta no WhatsApp não saiu.`)
+  );
 }
 
 // --- Descadastro ("sair da lista") -----------------------------------------
@@ -2980,6 +3165,10 @@ export default async function handler(req, res) {
   // POST do botão de cancelar inscrição do Gmail/Outlook).
   if (req.query?.descadastro) {
     return handleDescadastro(req, res, getDb());
+  }
+
+  if (req.method === "GET" && req.query?.tarefa === "prospeccao_whatsapp") {
+    return handleCronWhatsappProspeccao(res, getDb());
   }
 
   if (req.method !== "POST") {
@@ -3073,11 +3262,21 @@ export default async function handler(req, res) {
         return res.status(200).json({ ...resultado, segmentoUsado: segmento, buscaUsada: queryText });
       }
       if (req.body.action === "prospeccao_email") {
+        const motivo = origem === "cron" ? motivoParaNaoEnviarAgora("email") : null;
+        if (motivo) {
+          console.log(`[prospeccao] email (cron): não enviado, ${motivo}`);
+          return res.status(200).json({ enviados: 0, motivo });
+        }
         const resultado = await rotinaEnviarEmails({ db, origem });
         console.log(`[prospeccao] email (${origem}):`, JSON.stringify(resultado));
         return res.status(200).json(resultado);
       }
       if (req.body.action === "prospeccao_whatsapp") {
+        const motivo = origem === "cron" ? motivoParaNaoEnviarAgora("whatsapp") : null;
+        if (motivo) {
+          console.log(`[prospeccao] whatsapp (cron): não enviado, ${motivo}`);
+          return res.status(200).json({ enviados: 0, motivo });
+        }
         const resultado = await rotinaEnviarWhatsapp({ db, origem });
         console.log(`[prospeccao] whatsapp (${origem}):`, JSON.stringify(resultado));
         return res.status(200).json(resultado);
