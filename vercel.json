@@ -1,11 +1,18 @@
 {
   "rewrites": [
-    { "source": "/((?!api/).*)", "destination": "/index.html" }
+    {
+      "source": "/((?!api/).*)",
+      "destination": "/index.html"
+    }
   ],
   "crons": [
     {
       "path": "/api/auto-week",
       "schedule": "0 10 * * *"
+    },
+    {
+      "path": "/api/whatsapp-webhook?tarefa=prospeccao_whatsapp",
+      "schedule": "30 12 * * 1-5"
     }
   ]
 }
