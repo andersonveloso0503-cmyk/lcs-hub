@@ -7,3 +7,6 @@
 4. `hostgator/lcs-publicador.php`, na public_html, lê a `main` e coloca no site. Nunca troca arquivo que não criou. Roda pelo agendador do próprio cPanel (Tarefas Cron), nos minutos 13 e 43 de cada hora. **Não usa o cron-job.org**, mesmo que a tarefa agendada do Claude cite esse nome; ao falar com o Anderson, diga "agendador da HostGator".
 
 Categorias da capa: Portaria, Limpeza, Zeladoria, Recepção, Gestão.
+
+## Páginas de região
+`paginas/NOME.json` e `.html` viram `portaria-limpeza-*-porto-alegre.html`. Rode `python3 blog-lcs/paginas.py` e suba tudo por pull request; o publicador lê `paginas.json`. Precisa da versão de 01/01/2027 ou mais nova do `lcs-publicador.php` na HostGator.

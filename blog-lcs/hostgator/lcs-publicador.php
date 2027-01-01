@@ -82,6 +82,16 @@ foreach ($valido ? $arqs : [] as $n => $h)
 if (!$valido) $log[] = 'AVISO: não consegui ler o índice do blog, tento na próxima.';
 elseif ($todos && publica($arqs)) $noSitemap[SITE . 'blog.html'] = $indice['data'];
 
+// Páginas de região (portaria-limpeza-*.html), aprovadas do mesmo jeito.
+$paginas = json_decode(baixa($fonte . 'paginas.json?t=' . time()) ?? '', true);
+if (!is_array($paginas)) { $log[] = 'AVISO: não consegui ler a lista de páginas de região, tento na próxima.'; $paginas = []; }
+foreach ($paginas as $a) {
+    $p = $a['pagina'] ?? ''; $c = $a['capa'] ?? '';
+    if (!is_string($p) || !preg_match('/^portaria-limpeza-[a-z0-9-]+\.html$/D', $p) || $c !== substr($p, 0, -5) . '.jpg'
+        || !$ehData($a['data'] ?? '') || !$ehSha($a['sha_capa'] ?? '') || !$ehSha($a['sha_pagina'] ?? '')) { $log[] = 'IGNORADO: página de região inválida na lista.'; continue; }
+    if (publica([$c => $a['sha_capa'], $p => $a['sha_pagina']])) $noSitemap[SITE . $p] = $a['data'];
+}
+
 $sm = "$raiz/sitemap.xml";
 $xml = is_file($sm) ? (string)file_get_contents($sm) : '';
 $novo = $xml;
